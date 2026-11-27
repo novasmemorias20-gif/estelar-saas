@@ -1264,7 +1264,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.10.13.2';
+const VERSAO_APP = '2026.11.27.1';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -2894,6 +2894,8 @@ async function clVerOrcamento(orcamentoId, clienteId) {
   const { data: orc, error } = await supabaseClient.from('orcamentos').select('*').eq('id', orcamentoId).single();
   if (error || !orc) { conteudo.innerHTML = '<div class="card"><p class="msg erro">Não foi possível carregar o orçamento.</p></div>'; return; }
 
+  const { data: osVinc } = await supabaseClient.from('ordens_servico').select('id,status').eq('orcamento_id', orcamentoId).maybeSingle();
+  const osConcluida = !!(osVinc && osVinc.status === 'concluida');
   const itens = (orc.dados && orc.dados.items) || [];
   const itensHtml = itens.length
     ? itens.map(it => {
@@ -2909,11 +2911,16 @@ async function clVerOrcamento(orcamentoId, clienteId) {
       <div class="item-subtotal" style="margin-top:10px;"><span>Valor total</span><b>${money(orc.valor_total || 0)}</b></div>
     </div>
     <div class="card"><h3>Itens</h3>${itensHtml}</div>
+    ${osConcluida
+      ? '<p class="note">Este orçamento não pode mais ser editado porque a Ordem de Serviço dele já foi concluída.</p>'
+      : '<button class="btn" id="orcEditarBtn">Editar orçamento</button>'}
     <button class="btn btn-ambar" id="orcCriarOSBtn">Transformar em Ordem de Serviço</button>
     <button class="btn btn-secundario" id="orcExcluirBtn" style="color:var(--erro); border-color:var(--erro);">Excluir este orçamento</button>
     <div class="voltar-link" id="orcVoltarBtn">← Voltar para o cliente</div>
   `;
   document.getElementById('orcVoltarBtn').addEventListener('click', () => clVerDetalhes(clienteId));
+  const orcEditarBtn = document.getElementById('orcEditarBtn');
+  if (orcEditarBtn) orcEditarBtn.addEventListener('click', () => orcEditar(orcamentoId, clienteId));
   document.getElementById('orcCriarOSBtn').addEventListener('click', () => osAbrirComContexto({ agendaId: null, orcamentoId }));
   document.getElementById('orcExcluirBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, () => orcExcluir(orcamentoId, clienteId), 'Excluindo...'));
 }
@@ -4371,6 +4378,7 @@ let avNextId = 1;
 let avSalvarTimeout = null;
 let avClientesCache = [];
 let avOrcamentoSalvoId = null;
+let avEdicao = null; // { id, clienteId, nome, osId, pago } quando estamos editando um orçamento já salvo
 
 function money(v) { return v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }); }
 
@@ -4379,12 +4387,14 @@ function novoItemAvulso() {
 }
 
 function renderAvulso() {
+  avEdicao = null;
   avItems = [novoItemAvulso()];
   const c = empresaAtual.precos.config;
   const emp = empresaAtual.precos.dadosEmpresa;
 
   document.getElementById("conteudo").innerHTML = `
     <div id="avEditor">
+      <div class="card hidden" id="avEdicaoBanner" style="border-left:4px solid var(--ambar, #f59e0b);"></div>
       <div class="card">
         <details>
           <summary>Configurações de preço (valores médios, ajuste aqui)</summary>
@@ -4471,6 +4481,7 @@ function renderAvulso() {
       </div>
 
       <div class="voltar-link" id="avVoltarBtn">← Voltar para edição</div>
+      <div class="voltar-link hidden" id="avVoltarClienteBtn">← Voltar para o cliente</div>
     </div>
   `;
 
@@ -4698,7 +4709,98 @@ function avBuildStandaloneHTML(d) {
   </div><button class="print-btn no-print" onclick="window.print()">Salvar / imprimir PDF</button></div></body></html>`;
 }
 
+function avDadosParaSalvar(d) {
+  return {
+    items: avItems,
+    numero: d.numero,
+    validadeDias: document.getElementById('avValidadeDias').value,
+    desconto: { tipo: document.getElementById('avDescontoTipo').value, valor: document.getElementById('avDescontoValor').value }
+  };
+}
+
+function avItensParaOS() {
+  const cfg = construirConfigEstruturado(empresaAtual.precos.config);
+  return avItems.map(it => {
+    const dd = avItemDescricaoCliente(it);
+    return { titulo: dd.titulo, detalhe: dd.detalhe, valor: avCalcItem(it, cfg).total };
+  });
+}
+
+// Abre um orçamento já salvo na calculadora pra editar/acrescentar itens.
+async function orcEditar(orcamentoId, clienteId) {
+  const { data: orc, error } = await supabaseClient.from('orcamentos').select('*').eq('id', orcamentoId).single();
+  if (error || !orc) { mostrarToast('Não foi possível carregar o orçamento.', 'erro'); return; }
+  const { data: os } = await supabaseClient.from('ordens_servico').select('id,status,pago').eq('orcamento_id', orcamentoId).maybeSingle();
+  if (os && os.status === 'concluida') {
+    mostrarToast('A OS deste orçamento já foi concluída — não dá mais pra editar.', 'erro');
+    return;
+  }
+  const dados = orc.dados || {};
+  ativarTab('avulso');
+  document.getElementById('conteudo').dataset.abaAtual = 'avulso';
+  renderAvulso(); // reinicia a calculadora (e zera avEdicao)
+
+  avItems = (dados.items || []).map(it => Object.assign(novoItemAvulso(), it, { id: avNextId++ }));
+  if (!avItems.length) avItems = [novoItemAvulso()];
+  avOrcamentoNumero = dados.numero || null;
+  avOrcamentoSalvoId = orc.id;
+  avEdicao = { id: orc.id, clienteId: orc.cliente_id || clienteId, nome: orc.nome_cliente || '', osId: os ? os.id : null, pago: !!(os && os.pago) };
+  document.getElementById('avValidadeDias').value = dados.validadeDias || 7;
+  if (dados.desconto) {
+    document.getElementById('avDescontoTipo').value = dados.desconto.tipo || 'percentual';
+    document.getElementById('avDescontoValor').value = dados.desconto.valor || 0;
+  }
+  avRenderItems();
+
+  // Os itens são recalculados com a tabela de preços atual — avisa se isso muda o total original.
+  const cfg = avCfg();
+  const totalAtual = avItems.reduce((t, it) => t + avCalcItem(it, cfg).total, 0);
+  const mudou = Math.abs(totalAtual - (orc.valor_total || 0)) > 0.01;
+  const banner = document.getElementById('avEdicaoBanner');
+  banner.innerHTML = `<b>Editando ${esc(dados.numero || 'orçamento')}</b>` + (orc.nome_cliente ? ' · ' + esc(orc.nome_cliente) : '') +
+    `<div class="note" style="margin-top:6px;">Altere, remova ou acrescente itens e depois toque em "Gerar orçamento para o cliente" pra salvar as alterações.` +
+    (os ? ' A Ordem de Serviço vinculada será atualizada junto.' : '') + '</div>' +
+    (mudou ? `<div class="note" style="margin-top:6px; color:var(--erro);">Atenção: sua tabela de preços mudou desde que este orçamento foi salvo. O total era ${money(orc.valor_total || 0)} e, com os preços atuais, está em ${money(totalAtual)}. Ao salvar, vale o valor atual.</div>` : '') +
+    '<div class="voltar-link" id="avCancelarEdicaoBtn" style="margin-top:8px;">Cancelar edição</div>';
+  banner.classList.remove('hidden');
+  document.getElementById('avCancelarEdicaoBtn').addEventListener('click', () => irParaFichaCliente(avEdicao ? avEdicao.clienteId : clienteId));
+  window.scrollTo(0, 0);
+}
+
+async function avAtualizarOrcamento() {
+  const msg = document.getElementById('avSalvarMsg');
+  if (!avEdicao) return;
+  const d = avGerarDados();
+  if (!avItems.length) { msg.className = 'msg erro'; msg.textContent = 'Adicione pelo menos um item ao orçamento.'; return; }
+
+  if (avEdicao.osId) {
+    if (avEdicao.pago && !(await confirmarAcao('A OS deste orçamento já está marcada como paga. Alterar o orçamento muda o valor dela. Continuar?', { titulo: 'OS já paga', textoConfirmar: 'Continuar', perigo: false }))) return;
+    const { data: osAtual } = await supabaseClient.from('ordens_servico').select('dados,status').eq('id', avEdicao.osId).single();
+    if (osAtual && osAtual.status === 'concluida') { msg.className = 'msg erro'; msg.textContent = 'A OS já foi concluída — este orçamento não pode mais ser editado.'; return; }
+    const novoDadosOS = Object.assign({}, (osAtual && osAtual.dados) || {}, { items: avItensParaOS() });
+    // .neq garante que, se a OS for concluída entre a conferência e o salvamento, nada é alterado
+    const { data: osAtualizada, error: erroOS } = await supabaseClient.from('ordens_servico')
+      .update({ valor: d.total, dados: novoDadosOS })
+      .eq('id', avEdicao.osId).neq('status', 'concluida').select('id');
+    if (erroOS) { msg.className = 'msg erro'; msg.textContent = 'Erro ao atualizar a OS vinculada. Nada foi alterado no orçamento.'; return; }
+    if (!osAtualizada || !osAtualizada.length) { msg.className = 'msg erro'; msg.textContent = 'A OS já foi concluída — este orçamento não pode mais ser editado.'; return; }
+  }
+
+  const { data, error } = await supabaseClient.from('orcamentos')
+    .update({ dados: avDadosParaSalvar(d), valor_total: d.total, nome_cliente: document.getElementById('avClienteNome').value.trim() })
+    .eq('id', avEdicao.id).select('id');
+  if (error || !data || !data.length) {
+    msg.className = 'msg erro';
+    msg.textContent = 'Erro ao salvar as alterações. Toque em salvar de novo.' + (avEdicao.osId ? ' (a OS já foi atualizada; ao repetir fica tudo certo)' : '');
+    return;
+  }
+  msg.className = 'msg ok';
+  msg.textContent = avEdicao.osId ? 'Alterações salvas — orçamento e Ordem de Serviço atualizados!' : 'Alterações salvas!';
+  mostrarToast('Orçamento atualizado.', 'ok');
+}
+
 async function avSalvarOrcamento() {
+  if (avEdicao) return avAtualizarOrcamento();
   const clienteId = document.getElementById('avClienteSelect').value;
   const msg = document.getElementById('avSalvarMsg');
   if (!clienteId) {
@@ -4713,7 +4815,7 @@ async function avSalvarOrcamento() {
     cliente_id: clienteId,
     tipo: 'avulso',
     nome_cliente: document.getElementById('avClienteNome').value.trim(),
-    dados: { items: avItems, numero: d.numero, validadeDias: document.getElementById('avValidadeDias').value },
+    dados: avDadosParaSalvar(d),
     valor_total: d.total
   }).select().single();
   if (error) { msg.className = 'msg erro'; msg.textContent = 'Erro ao salvar orçamento.'; return; }
@@ -4772,14 +4874,27 @@ function ligarEventosAvulso() {
   document.getElementById('avDescontoValor').addEventListener('input', avCalcular);
 
   document.getElementById('avGerarClienteBtn').addEventListener('click', async () => {
-    avOrcamentoSalvoId = null;
-    avOrcamentoNumero = null;
+    if (!avEdicao) { avOrcamentoSalvoId = null; avOrcamentoNumero = null; }
     const { data: clientes } = await supabaseClient.from('clientes').select('id,nome').eq('empresa_id', empresaAtual.id).order('nome');
     avClientesCache = clientes || [];
     const select = document.getElementById('avClienteSelect');
     select.innerHTML = '<option value="">— selecionar cliente —</option>' + avClientesCache.map(c => `<option value="${c.id}">${esc(c.nome)}</option>`).join('');
     document.getElementById('avSalvarMsg').textContent = '';
     document.getElementById('avAgendarBox').classList.add('hidden');
+    select.disabled = false;
+    const salvarBtn = document.getElementById('avSalvarOrcamentoBtn');
+    const voltarClienteBtn = document.getElementById('avVoltarClienteBtn');
+    if (avEdicao) {
+      select.value = avEdicao.clienteId; // cliente do orçamento não muda na edição
+      select.disabled = true;
+      if (avEdicao.nome) document.getElementById('avClienteNome').value = avEdicao.nome;
+      else { const cSel = avClientesCache.find(c => c.id === avEdicao.clienteId); if (cSel) document.getElementById('avClienteNome').value = cSel.nome; }
+      salvarBtn.textContent = 'Salvar alterações do orçamento';
+      voltarClienteBtn.classList.remove('hidden');
+    } else {
+      salvarBtn.textContent = 'Salvar orçamento no histórico do cliente';
+      voltarClienteBtn.classList.add('hidden');
+    }
     avMontarProposta();
     document.getElementById('avEditor').classList.add('hidden');
     document.getElementById('avClientView').classList.remove('hidden');
@@ -4794,6 +4909,7 @@ function ligarEventosAvulso() {
     if (!avOrcamentoSalvoId) return;
     osAbrirComContexto({ orcamentoId: avOrcamentoSalvoId });
   });
+  document.getElementById('avVoltarClienteBtn').addEventListener('click', () => { if (avEdicao) irParaFichaCliente(avEdicao.clienteId); });
   document.getElementById('avVoltarBtn').addEventListener('click', () => {
     document.getElementById('avClientView').classList.add('hidden');
     document.getElementById('avEditor').classList.remove('hidden');
@@ -5344,7 +5460,7 @@ function ctMontarContrato() {
 try {
   const _expor = { sair, iniciar, mostrarAba, salvarDadosEmpresa, carregarStatusGoogle, vincularGoogle,
     renderInicio, irParaNovoClienteAtalho, irParaNovaOS, renderClientes, clCarregarLista, clVerDetalhes,
-    clSalvarEdicao, clExcluir, clSalvarNovo, clVerOrcamento, orcExcluir, irParaFichaCliente, clAbrirAgendaItem,
+    clSalvarEdicao, clExcluir, clSalvarNovo, clVerOrcamento, orcExcluir, orcEditar, irParaFichaCliente, clAbrirAgendaItem,
     osAbrirComContexto, clExcluir, renderAgenda, agSalvarNovo, agAtualizarStatus, agAtualizarDinamico, irParaKanbanOS,
     agRenderKanban, cpSalvar, cpExcluir, agRenderCalendario, agRenderDia, voltarDoOS, osCriarCompromissoVinculado,
     osConfirmarAgendamento, osSalvar, osExcluir, renderAvulso, avSalvarOrcamento, avSalvarConfig, novoItemAvulso,
