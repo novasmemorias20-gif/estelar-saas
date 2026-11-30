@@ -323,7 +323,7 @@ function esc(str) {
 
 let empresaAtual = null;
 
-const VALORES_PADRAO = { baseInstalacao:280, baseManutencao:100, baseHigienizacao:175, add9000:0, add12000:0, add18000:60, add24000:100, add30000:150, add36000:210, multMedio:1.15, multDificil:1.45, precoMetro:45, precoSuporte:60, precoEletrica:100, materiaisInstalacao:120, materiaisManutencao:35 };
+const VALORES_PADRAO = { baseInstalacao:280, baseManutencao:100, baseHigienizacao:175, add9000:0, add12000:0, add18000:60, add24000:100, add30000:150, add36000:210, multMedio:1.15, multDificil:1.45, precoMetro:45, precoSuporte:60, precoEletrica:100, materiaisInstalacao:120, materiaisManutencao:35, addCassete:150, addPisoTeto:100, addDutado:250, baseCondMulti:200, baseCondVrf:500 };
 const DADOS_EMPRESA_PADRAO = { cnpj: '', endereco: '', telefone: '', email: '' };
 
 async function sair() {
@@ -371,6 +371,7 @@ async function iniciar() {
     if (!empresa.precos || !empresa.precos.config) {
       empresa.precos = { config: Object.assign({}, VALORES_PADRAO), dadosEmpresa: Object.assign({}, DADOS_EMPRESA_PADRAO) };
     }
+    empresa.precos.config = Object.assign({}, VALORES_PADRAO, empresa.precos.config); // contas antigas ganham os preços novos
 
     empresaAtual = empresa;
     offlineCacheSalvar('sessao_identidade', { modoFuncionario: false, funcionarioNome: null, empresaAtual });
@@ -1264,7 +1265,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.11.27.1';
+const VERSAO_APP = '2026.11.30.2';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -2888,6 +2889,44 @@ function clAtualizarProximaVisita(cliente, agendaItens) {
   else el.innerHTML = `Última visita: ${ultima.toLocaleDateString('pt-BR')} · próxima prevista: ${dataFmt} (em ${diffDias} dias)`;
 }
 
+// Monta os dados do PDF a partir de um orçamento já salvo (sem depender da calculadora aberta)
+function avDadosPDFSalvo(orc) {
+  const dados = orc.dados || {};
+  const cfg = construirConfigEstruturado(empresaAtual.precos.config);
+  let itens, total, avisoPreco = false;
+  if (Array.isArray(dados.itensCalc) && dados.itensCalc.length) {
+    itens = dados.itensCalc.map(i => ({ titulo: i.titulo, detalhe: i.detalhe, valor: money(i.valor) }));
+    total = orc.valor_total || dados.itensCalc.reduce((t, i) => t + (i.valor || 0), 0);
+  } else {
+    // orçamento salvo antes do PDF da ficha: recalcula com a tabela de preços atual
+    let soma = 0;
+    itens = (dados.items || []).map(it => { const dd = avItemDescricaoCliente(it); const v = avCalcItem(it, cfg).total; soma += v; return { titulo: dd.titulo, detalhe: dd.detalhe, valor: money(v) }; });
+    total = soma;
+    avisoPreco = Math.abs(soma - (orc.valor_total || 0)) > 0.01;
+  }
+  let descontoValor = 0, descontoPct = 0;
+  if (dados.desconto) {
+    const v = parseFloat(dados.desconto.valor) || 0;
+    if (dados.desconto.tipo === 'percentual') { descontoPct = v; descontoValor = total * (v / 100); }
+    else { descontoValor = v; descontoPct = total > 0 ? (v / total) * 100 : 0; }
+    if (descontoValor > total) descontoValor = total;
+    descontoPct = Math.round(descontoPct * 100) / 100;
+  }
+  const validade = parseInt(dados.validadeDias) || 7;
+  const emitidoRaw = dados.emitidoEm || orc.created_at;
+  const emitido = emitidoRaw && !isNaN(new Date(emitidoRaw)) ? new Date(emitidoRaw) : new Date();
+  const validadeAte = new Date(emitido.getTime() + validade * 86400000);
+  return {
+    avisoPreco, totalSalvo: orc.valor_total || 0, totalAtual: total,
+    d: {
+      nome: orc.nome_cliente || '', numero: dados.numero || 'Orçamento', itens, validade,
+      emitidoFmt: emitido.toLocaleDateString('pt-BR'), validadeAteFmt: validadeAte.toLocaleDateString('pt-BR'),
+      temDesconto: descontoValor > 0, totalFormatado: money(total), totalComDescontoFormatado: money(total - descontoValor),
+      descontoFormatado: money(descontoValor), descontoPercentual: descontoPct
+    }
+  };
+}
+
 async function clVerOrcamento(orcamentoId, clienteId) {
   const conteudo = document.getElementById("conteudo");
   conteudo.innerHTML = '<div class="card"><p class="vazio">Carregando...</p></div>';
@@ -2914,6 +2953,7 @@ async function clVerOrcamento(orcamentoId, clienteId) {
     ${osConcluida
       ? '<p class="note">Este orçamento não pode mais ser editado porque a Ordem de Serviço dele já foi concluída.</p>'
       : '<button class="btn" id="orcEditarBtn">Editar orçamento</button>'}
+    <button class="btn btn-secundario" id="orcPdfBtn">Gerar PDF do orçamento</button>
     <button class="btn btn-ambar" id="orcCriarOSBtn">Transformar em Ordem de Serviço</button>
     <button class="btn btn-secundario" id="orcExcluirBtn" style="color:var(--erro); border-color:var(--erro);">Excluir este orçamento</button>
     <div class="voltar-link" id="orcVoltarBtn">← Voltar para o cliente</div>
@@ -2921,6 +2961,13 @@ async function clVerOrcamento(orcamentoId, clienteId) {
   document.getElementById('orcVoltarBtn').addEventListener('click', () => clVerDetalhes(clienteId));
   const orcEditarBtn = document.getElementById('orcEditarBtn');
   if (orcEditarBtn) orcEditarBtn.addEventListener('click', () => orcEditar(orcamentoId, clienteId));
+  document.getElementById('orcPdfBtn').addEventListener('click', () => {
+    const r = avDadosPDFSalvo(orc);
+    if (r.avisoPreco && !window.confirm('Sua tabela de preços mudou desde que este orçamento foi salvo. O PDF mostraria ' + money(r.totalAtual) + ' em vez de ' + money(r.totalSalvo) + '. Gerar mesmo assim?')) return;
+    const url = URL.createObjectURL(new Blob([avBuildStandaloneHTML(r.d)], { type: 'text/html' }));
+    const win = window.open(url, '_blank');
+    if (!win) mostrarToast('O navegador bloqueou a nova aba. Permita pop-ups para este site e tente novamente.', 'erro');
+  });
   document.getElementById('orcCriarOSBtn').addEventListener('click', () => osAbrirComContexto({ agendaId: null, orcamentoId }));
   document.getElementById('orcExcluirBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, () => orcExcluir(orcamentoId, clienteId), 'Excluindo...'));
 }
@@ -4378,18 +4425,20 @@ let avNextId = 1;
 let avSalvarTimeout = null;
 let avClientesCache = [];
 let avOrcamentoSalvoId = null;
+let avEmitidoEm = null; // data de emissão (ISO) preservada ao editar um orçamento salvo
 let avEdicao = null; // { id, clienteId, nome, osId, pago } quando estamos editando um orçamento já salvo
 
 function money(v) { return v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }); }
 
 function novoItemAvulso() {
-  return { id: avNextId++, tipo: 'instalacao', porte: '12000', dificuldade: 'medio', metros: 3, suporte: false, eletrica220: false, pecasDesc: '', pecas: 0, extraDesc: '', extraValor: 0 };
+  return { id: avNextId++, tipo: 'instalacao', sistema: 'split', porte: '12000', dificuldade: 'medio', metros: 3, suporte: false, eletrica220: false, condBtus: 18000, evaps: [], pecasDesc: '', pecas: 0, extraDesc: '', extraValor: 0 };
 }
 
 function renderAvulso() {
   avEdicao = null;
+  avEmitidoEm = null;
   avItems = [novoItemAvulso()];
-  const c = empresaAtual.precos.config;
+  const c = Object.assign({}, VALORES_PADRAO, empresaAtual.precos.config);
   const emp = empresaAtual.precos.dadosEmpresa;
 
   document.getElementById("conteudo").innerHTML = `
@@ -4410,6 +4459,11 @@ function renderAvulso() {
             <span>Adicional — 36.000+ (R$)</span><input type="number" id="add36000" value="${c.add36000}">
             <span>Multiplicador dificuldade — Médio</span><input type="number" id="multMedio" value="${c.multMedio}" step="0.01">
             <span>Multiplicador dificuldade — Difícil</span><input type="number" id="multDificil" value="${c.multDificil}" step="0.01">
+            <span>Adicional mão de obra — Cassete (R$)</span><input type="number" id="addCassete" value="${c.addCassete}">
+            <span>Adicional mão de obra — Piso Teto (R$)</span><input type="number" id="addPisoTeto" value="${c.addPisoTeto}">
+            <span>Adicional mão de obra — Dutado (R$)</span><input type="number" id="addDutado" value="${c.addDutado}">
+            <span>Mão de obra da condensadora — Multi Split (R$)</span><input type="number" id="baseCondMulti" value="${c.baseCondMulti}">
+            <span>Mão de obra da condensadora — VRF (R$)</span><input type="number" id="baseCondVrf" value="${c.baseCondVrf}">
             <span>Preço por metro de tubulação (R$)</span><input type="number" id="precoMetro" value="${c.precoMetro}">
             <span>Suporte extra — fixo (R$)</span><input type="number" id="precoSuporte" value="${c.precoSuporte}">
             <span>Elétrica 220V — fixo (R$)</span><input type="number" id="precoEletrica" value="${c.precoEletrica}">
@@ -4495,12 +4549,14 @@ function construirConfigEstruturado(raw) {
     add: { '9000': raw.add9000, '12000': raw.add12000, '18000': raw.add18000, '24000': raw.add24000, '30000': raw.add30000, '36000': raw.add36000 },
     multMedio: raw.multMedio || 1, multDificil: raw.multDificil || 1,
     precoMetro: raw.precoMetro, precoSuporte: raw.precoSuporte, precoEletrica: raw.precoEletrica,
-    materiaisInstalacao: raw.materiaisInstalacao, materiaisManutencao: raw.materiaisManutencao
+    materiaisInstalacao: raw.materiaisInstalacao, materiaisManutencao: raw.materiaisManutencao,
+    addCassete: raw.addCassete ?? VALORES_PADRAO.addCassete, addPisoTeto: raw.addPisoTeto ?? VALORES_PADRAO.addPisoTeto, addDutado: raw.addDutado ?? VALORES_PADRAO.addDutado,
+    baseCondMulti: raw.baseCondMulti ?? VALORES_PADRAO.baseCondMulti, baseCondVrf: raw.baseCondVrf ?? VALORES_PADRAO.baseCondVrf
   };
 }
 
 function avCfg() {
-  const ids = ['baseInstalacao','baseManutencao','baseHigienizacao','add9000','add12000','add18000','add24000','add30000','add36000','multMedio','multDificil','precoMetro','precoSuporte','precoEletrica','materiaisInstalacao','materiaisManutencao'];
+  const ids = ['baseInstalacao','baseManutencao','baseHigienizacao','add9000','add12000','add18000','add24000','add30000','add36000','multMedio','multDificil','addCassete','addPisoTeto','addDutado','baseCondMulti','baseCondVrf','precoMetro','precoSuporte','precoEletrica','materiaisInstalacao','materiaisManutencao'];
   const c = {};
   ids.forEach(id => { c[id] = parseFloat(document.getElementById(id).value) || 0; });
   const estruturado = construirConfigEstruturado(c);
@@ -4508,55 +4564,134 @@ function avCfg() {
   return estruturado;
 }
 
+const AV_SISTEMAS = { split: 'Split Hi-Wall', cassete: 'Cassete', pisoteto: 'Piso Teto', dutado: 'Dutado (com duto)', multi: 'Multi Split', vrf: 'VRF' };
+const AV_EVAP_TIPOS = { hiwall: 'Hi-Wall', cassete: 'Cassete', pisoteto: 'Piso Teto', dutado: 'Dutado' };
+const AV_PORTES_SPLIT = ['9000', '12000', '18000', '24000', '30000', '36000'];
+const AV_PORTES_GRANDES = ['9000', '12000', '18000', '24000', '30000', '36000', '48000', '60000'];
+
+function avFmtBtus(n) { return (parseFloat(n) || 0).toLocaleString('pt-BR'); }
+function avEhMulti(it) { return it.sistema === 'multi' || it.sistema === 'vrf'; }
+
+// Adicional de mão de obra pela capacidade (faixas da tabela de preços; acima de 30.000 usa a faixa 36.000+)
+function avAdicionalBtus(btus, c) {
+  const n = parseFloat(btus) || 0;
+  if (n <= 9000) return c.add['9000'] || 0;
+  if (n <= 12000) return c.add['12000'] || 0;
+  if (n <= 18000) return c.add['18000'] || 0;
+  if (n <= 24000) return c.add['24000'] || 0;
+  if (n <= 30000) return c.add['30000'] || 0;
+  return c.add['36000'] || 0;
+}
+function avAdicionalTipo(chave, c) {
+  return chave === 'cassete' ? (c.addCassete || 0) : chave === 'pisoteto' ? (c.addPisoTeto || 0) : chave === 'dutado' ? (c.addDutado || 0) : 0;
+}
+
 function avCalcItem(it, c) {
+  const sistema = it.sistema || 'split';
   const baseServico = it.tipo === 'instalacao' ? c.baseInstalacao : (it.tipo === 'manutencao' ? c.baseManutencao : c.baseHigienizacao);
-  const adicionalPorte = c.add[it.porte] || 0;
   const multDif = it.dificuldade === 'medio' ? c.multMedio : (it.dificuldade === 'dificil' ? c.multDificil : 1);
-  const maoDeObra = (baseServico + adicionalPorte) * multDif;
-  let materiais = 0, tubulacaoCusto = 0, suporteCusto = 0, eletricaCusto = 0;
-  if (it.tipo === 'instalacao') {
-    tubulacaoCusto = (it.metros || 0) * c.precoMetro;
-    suporteCusto = it.suporte ? c.precoSuporte : 0;
-    eletricaCusto = it.eletrica220 ? c.precoEletrica : 0;
-    materiais = c.materiaisInstalacao + tubulacaoCusto + suporteCusto + eletricaCusto;
-  } else { materiais = c.materiaisManutencao; }
+  let maoDeObra = 0, materiais = 0;
+  if (avEhMulti(it)) {
+    const evaps = it.evaps || [];
+    const baseCond = it.tipo === 'instalacao' ? (sistema === 'vrf' ? c.baseCondVrf : c.baseCondMulti) : baseServico;
+    maoDeObra = (baseCond + avAdicionalBtus(it.condBtus, c)) * multDif;
+    evaps.forEach(ev => { maoDeObra += (baseServico + avAdicionalBtus(ev.btus, c) + avAdicionalTipo(ev.tipo, c)) * multDif; });
+    if (it.tipo === 'instalacao') {
+      materiais = evaps.reduce((t, ev) => t + c.materiaisInstalacao + (parseFloat(ev.metros) || 0) * c.precoMetro, 0)
+        + (it.suporte ? c.precoSuporte : 0) + (it.eletrica220 ? c.precoEletrica : 0);
+    } else { materiais = c.materiaisManutencao * (evaps.length + 1); }
+  } else {
+    maoDeObra = (baseServico + avAdicionalBtus(it.porte, c) + avAdicionalTipo(sistema, c)) * multDif;
+    if (it.tipo === 'instalacao') {
+      const tubulacaoCusto = (it.metros || 0) * c.precoMetro;
+      const suporteCusto = it.suporte ? c.precoSuporte : 0;
+      const eletricaCusto = it.eletrica220 ? c.precoEletrica : 0;
+      materiais = c.materiaisInstalacao + tubulacaoCusto + suporteCusto + eletricaCusto;
+    } else { materiais = c.materiaisManutencao; }
+  }
   const pecasValor = it.tipo === 'manutencao' ? (parseFloat(it.pecas) || 0) : 0;
   const extraValor = parseFloat(it.extraValor) || 0;
   return { maoDeObra, materiais, pecas: pecasValor, extra: extraValor, total: maoDeObra + materiais + pecasValor + extraValor };
 }
+
+// Simultaneidade = soma das evaporadoras ÷ capacidade da condensadora
+function avSimultaneidade(it) {
+  const cond = parseFloat(it.condBtus) || 0;
+  const soma = (it.evaps || []).reduce((t, ev) => t + (parseFloat(ev.btus) || 0), 0);
+  return { cond, soma, pct: cond > 0 ? Math.round((soma / cond) * 100) : 0 };
+}
+function avSimHtml(it) {
+  if (!(it.evaps || []).length) return 'Adicione as evaporadoras para ver a simultaneidade do sistema.';
+  const r = avSimultaneidade(it);
+  if (!r.cond) return 'Informe a capacidade da condensadora para calcular a simultaneidade.';
+  return `Simultaneidade do sistema: <b style="font-size:17px;">${r.pct}%</b><div style="font-size:12px;opacity:.8;margin-top:2px;">Evaporadoras ${avFmtBtus(r.soma)} ÷ condensadora ${avFmtBtus(r.cond)} BTUs</div>` +
+    (r.pct > 130 ? '<div style="font-size:12px;margin-top:4px;color:var(--erro);">Acima de 130% — confira o limite de simultaneidade do fabricante.</div>' : '');
+}
+// Ao trocar o tipo de equipamento: ajusta porte e, em multi/VRF, já cria 2 evaporadoras para começar
+function avAplicarSistema(it) {
+  if (avEhMulti(it)) {
+    if (!(it.evaps || []).length) {
+      const vrf = it.sistema === 'vrf';
+      it.condBtus = vrf ? 48000 : 18000;
+      it.evaps = [0, 1].map(() => avNovaEvap(vrf ? 24000 : 9000));
+    }
+  } else {
+    const lista = it.sistema === 'split' ? AV_PORTES_SPLIT : AV_PORTES_GRANDES;
+    if (!lista.includes(it.porte)) it.porte = '36000';
+  }
+}
+function avNovaEvap(btus) { return { id: avNextId++, tipo: 'hiwall', btus: btus || 9000, metros: 3 }; }
 
 function avTipoLabel(t) { return t === 'instalacao' ? 'Instalação' : (t === 'manutencao' ? 'Manutenção' : 'Higienização'); }
 
 function avRenderItems() {
   const container = document.getElementById('avItemsContainer');
   container.innerHTML = '';
+  const optSel = (obj, atual) => Object.keys(obj).map(k => `<option value="${k}" ${atual === k ? 'selected' : ''}>${obj[k]}</option>`).join('');
   avItems.forEach((it, idx) => {
+    const sis = it.sistema || 'split';
+    const multi = avEhMulti(it);
+    const inst = it.tipo === 'instalacao';
     const div = document.createElement('div');
     div.className = 'item-card';
+    let sistemaHtml;
+    if (!multi) {
+      const lista = sis === 'split' ? AV_PORTES_SPLIT : AV_PORTES_GRANDES;
+      sistemaHtml = `<label>Porte do aparelho (BTUs)</label><select data-field="porte" data-id="${it.id}">` +
+        lista.map(v => `<option value="${v}" ${it.porte === v ? 'selected' : ''}>${(v === '36000' && sis === 'split') ? '36.000+' : avFmtBtus(v)}</option>`).join('') + `</select>`;
+    } else {
+      const evHtml = (it.evaps || []).map((ev, i) =>
+        `<div style="display:grid;grid-template-columns:${inst ? '1.3fr 1fr .8fr auto' : '1.3fr 1fr auto'};gap:6px;align-items:end;margin-top:8px;">
+          <div class="field" style="min-width:0;"><label>Evaporadora ${i + 1}</label><select data-evap-field="tipo" data-id="${it.id}" data-evap-id="${ev.id}">${optSel(AV_EVAP_TIPOS, ev.tipo)}</select></div>
+          <div class="field" style="min-width:0;"><label>BTUs</label><input type="number" min="0" step="1000" inputmode="numeric" list="avBtusList" data-evap-field="btus" data-id="${it.id}" data-evap-id="${ev.id}" value="${ev.btus || ''}"></div>
+          ${inst ? `<div class="field" style="min-width:0;"><label>Tubul. (m)</label><input type="number" min="0" step="0.5" data-evap-field="metros" data-id="${it.id}" data-evap-id="${ev.id}" value="${ev.metros || 0}"></div>` : ''}
+          <button class="remove-btn" type="button" data-remove-evap="${ev.id}" data-id="${it.id}">✕</button>
+        </div>`).join('');
+      sistemaHtml = `<label>Condensadora (BTUs)</label><input type="number" min="0" step="1000" inputmode="numeric" list="avBtusList" data-field="condBtus" data-id="${it.id}" value="${it.condBtus || ''}">` +
+        evHtml +
+        `<button class="add-btn" type="button" data-add-evap="${it.id}" style="margin-top:10px;">+ Adicionar evaporadora</button>` +
+        `<div class="sim-box" style="margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(37,99,235,.09);font-size:13px;">${avSimHtml(it)}</div>`;
+    }
     div.innerHTML =
-      `<div class="item-header"><span>Item ${idx + 1} — ${avTipoLabel(it.tipo)}</span><button class="remove-btn" data-remove="${it.id}">✕</button></div>` +
+      `<div class="item-header"><span>Item ${idx + 1} — ${avTipoLabel(it.tipo)} · ${AV_SISTEMAS[sis]}</span><button class="remove-btn" data-remove="${it.id}">✕</button></div>` +
       `<div class="grid3">` +
       `<div class="field"><label>Tipo de serviço</label><select data-field="tipo" data-id="${it.id}">
         <option value="instalacao" ${it.tipo === 'instalacao' ? 'selected' : ''}>Instalação</option>
         <option value="manutencao" ${it.tipo === 'manutencao' ? 'selected' : ''}>Manutenção</option>
         <option value="higienizacao" ${it.tipo === 'higienizacao' ? 'selected' : ''}>Higienização</option>
       </select></div>` +
-      `<div class="field"><label>Porte do aparelho (BTUs)</label><select data-field="porte" data-id="${it.id}">` +
-        ['9000','12000','18000','24000','30000','36000'].map(v => {
-          const lbl = v === '36000' ? '36.000+' : (parseInt(v)/1000) + '.000';
-          return `<option value="${v}" ${it.porte === v ? 'selected' : ''}>${lbl}</option>`;
-        }).join('') +
-      `</select></div>` +
+      `<div class="field"><label>Tipo de equipamento</label><select data-field="sistema" data-id="${it.id}">${optSel(AV_SISTEMAS, sis)}</select></div>` +
       `<div class="field"><label>Dificuldade de acesso</label><select data-field="dificuldade" data-id="${it.id}">
         <option value="facil" ${it.dificuldade === 'facil' ? 'selected' : ''}>Fácil — térreo / fácil acesso</option>
         <option value="medio" ${it.dificuldade === 'medio' ? 'selected' : ''}>Médio</option>
         <option value="dificil" ${it.dificuldade === 'dificil' ? 'selected' : ''}>Difícil — altura / acesso complicado</option>
       </select></div>` +
       `</div>` +
-      (it.tipo === 'instalacao' ?
-        `<label>Distância entre unidades — metros de infra</label>
-        <input type="number" min="0" step="0.5" data-field="metros" data-id="${it.id}" value="${it.metros}">
-        <div class="checkbox-row"><input type="checkbox" data-field="suporte" data-id="${it.id}" ${it.suporte ? 'checked' : ''}><label>Precisa de suporte / estrutura extra</label></div>
+      sistemaHtml +
+      (inst ?
+        (multi ? '' : `<label>Distância entre unidades — metros de infra</label>
+        <input type="number" min="0" step="0.5" data-field="metros" data-id="${it.id}" value="${it.metros}">`) +
+        `<div class="checkbox-row"><input type="checkbox" data-field="suporte" data-id="${it.id}" ${it.suporte ? 'checked' : ''}><label>Precisa de suporte / estrutura extra${multi ? ' (condensadora)' : ''}</label></div>
         <div class="checkbox-row"><input type="checkbox" data-field="eletrica220" data-id="${it.id}" ${it.eletrica220 ? 'checked' : ''}><label>Instalação elétrica 220V</label></div>` : '') +
       (it.tipo === 'manutencao' ?
         `<label>Peça(s) a substituir — descrição (opcional)</label>
@@ -4569,6 +4704,7 @@ function avRenderItems() {
       <div class="item-subtotal"><span>Subtotal do item</span><b class="subtotal-value"></b></div>`;
     container.appendChild(div);
   });
+  container.insertAdjacentHTML('beforeend', '<datalist id="avBtusList">' + [7000, 9000, 12000, 18000, 24000, 30000, 36000, 48000, 60000, 76000, 96000].map(v => `<option value="${v}">`).join('') + '</datalist>');
   avCalcular();
 }
 
@@ -4590,7 +4726,11 @@ function avCalcular() {
     const r = avCalcItem(it, c);
     grandTotal += r.total; maoDeObraTotal += r.maoDeObra; materiaisTotal += r.materiais; pecasTotal += r.pecas; extraTotal += r.extra;
     const card = cards[idx];
-    if (card) card.querySelector('.subtotal-value').textContent = money(r.total);
+    if (card) {
+      card.querySelector('.subtotal-value').textContent = money(r.total);
+      const sb = card.querySelector('.sim-box');
+      if (sb) sb.innerHTML = avSimHtml(it);
+    }
   });
   const desconto = avCalcularDesconto(grandTotal);
   document.getElementById('avTotalValue').textContent = money(grandTotal);
@@ -4607,20 +4747,32 @@ function avCalcular() {
 }
 
 function avItemDescricaoCliente(it) {
-  const porteLabel = (parseInt(it.porte) / 1000) + '.000 BTUs';
+  const sis = it.sistema || 'split';
   const extraSufixo = it.extraDesc && parseFloat(it.extraValor) > 0 ? ' + ' + it.extraDesc : '';
-  if (it.tipo === 'instalacao') {
-    let det = `Aparelho ${porteLabel} — tubulação de ${it.metros || 0}m`;
-    if (it.suporte) det += ' + suporte extra';
-    if (it.eletrica220) det += ' + instalação elétrica 220V';
-    return { titulo: 'Instalação de ar-condicionado', detalhe: det + extraSufixo };
+  const baseTitulo = it.tipo === 'instalacao' ? 'Instalação de ar-condicionado' : (it.tipo === 'manutencao' ? 'Manutenção' : 'Higienização');
+  const titulo = baseTitulo + (sis !== 'split' ? ' — ' + AV_SISTEMAS[sis] : '');
+  let detalhe;
+  if (avEhMulti(it)) {
+    const evaps = it.evaps || [];
+    const sim = avSimultaneidade(it);
+    detalhe = `Condensadora ${avFmtBtus(it.condBtus)} BTUs + ${evaps.length} evaporadora${evaps.length === 1 ? '' : 's'}`;
+    if (evaps.length) detalhe += ` (${evaps.map(ev => `${AV_EVAP_TIPOS[ev.tipo] || 'Hi-Wall'} ${avFmtBtus(ev.btus)}`).join(' + ')} BTUs)`;
+    if (evaps.length && sim.cond) detalhe += ` — simultaneidade ${sim.pct}%`;
+    if (it.tipo === 'instalacao') {
+      const metros = evaps.reduce((t, ev) => t + (parseFloat(ev.metros) || 0), 0);
+      detalhe += ` — tubulação de ${metros}m no total`;
+      if (it.suporte) detalhe += ' + suporte extra';
+      if (it.eletrica220) detalhe += ' + instalação elétrica 220V';
+    } else if (it.tipo === 'manutencao' && it.pecasDesc) detalhe += ' — peça: ' + it.pecasDesc;
+  } else {
+    detalhe = `Aparelho ${avFmtBtus(it.porte)} BTUs`;
+    if (it.tipo === 'instalacao') {
+      detalhe += ` — tubulação de ${it.metros || 0}m`;
+      if (it.suporte) detalhe += ' + suporte extra';
+      if (it.eletrica220) detalhe += ' + instalação elétrica 220V';
+    } else if (it.tipo === 'manutencao' && it.pecasDesc) detalhe += ' — peça: ' + it.pecasDesc;
   }
-  if (it.tipo === 'manutencao') {
-    let det2 = `Aparelho ${porteLabel}`;
-    if (it.pecasDesc) det2 += ' — peça: ' + it.pecasDesc;
-    return { titulo: 'Manutenção', detalhe: det2 + extraSufixo };
-  }
-  return { titulo: 'Higienização', detalhe: `Aparelho ${porteLabel}` + extraSufixo };
+  return { titulo, detalhe: detalhe + extraSufixo };
 }
 
 let avOrcamentoNumero = null;
@@ -4655,10 +4807,13 @@ function avGerarDados() {
   const desconto = avCalcularDesconto(grandTotal);
   const validade = parseInt(document.getElementById('avValidadeDias').value) || 7;
   const nome = document.getElementById('avClienteNome').value.trim();
+  const emitido = avEmitidoEm && !isNaN(new Date(avEmitidoEm)) ? new Date(avEmitidoEm) : new Date();
+  const validadeAte = new Date(emitido.getTime() + validade * 86400000);
+  const itens = avItems.map(it => { const dd = avItemDescricaoCliente(it); const v = avCalcItem(it, c).total; return { titulo: dd.titulo, detalhe: dd.detalhe, valor: money(v), valorNum: v }; });
   const footerText = `Esta proposta comercial é válida por ${validade} dias. Valores sujeitos a confirmação técnica durante a vistoria no local.`;
   const condicoesHtml = `<b>Condições comerciais</b>Pagamento combinado na confirmação do serviço. Garantia de 90 dias sobre a mão de obra executada.` + (desconto.valor > 0 ? ' O valor à vista já reflete a política de desconto vigente.' : '');
   const whatsText = `Orçamento ${empresaAtual.nome_empresa}` + (nome ? ' — ' + nome : '') + '\n\n' + whatsLines.join('\n') + '\n\nTotal: ' + money(grandTotal) + (desconto.valor > 0 ? '\nÀ vista (com desconto): ' + money(desconto.totalComDesconto) : '') + '\nVálido por ' + validade + ' dias.';
-  return { itemsHtml: itemsHtml || '<div class="proposal-item"><div class="detalhe">Nenhum item adicionado ainda.</div></div>', total: grandTotal, totalFormatado: money(grandTotal), temDesconto: desconto.valor > 0, totalComDescontoFormatado: money(desconto.totalComDesconto), numero: avGerarNumero(), condicoesHtml, empresaHtml: avEmpresaRodapeHtml(), footerText, whatsText, nome };
+  return { itemsHtml: itemsHtml || '<div class="proposal-item"><div class="detalhe">Nenhum item adicionado ainda.</div></div>', total: grandTotal, totalFormatado: money(grandTotal), temDesconto: desconto.valor > 0, totalComDescontoFormatado: money(desconto.totalComDesconto), numero: avGerarNumero(), itens, validade, emitidoEm: emitido.toISOString(), emitidoFmt: emitido.toLocaleDateString('pt-BR'), validadeAteFmt: validadeAte.toLocaleDateString('pt-BR'), descontoFormatado: money(desconto.valor), descontoPercentual: desconto.percentual, condicoesHtml, empresaHtml: avEmpresaRodapeHtml(), footerText, whatsText, nome };
 }
 
 function avMontarProposta() {
@@ -4674,45 +4829,137 @@ function avMontarProposta() {
 }
 
 function avBuildStandaloneHTML(d) {
-  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Orçamento${d.nome ? ' — ' + esc(d.nome) : ''}</title><style>
-  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f1f5f9;padding:20px;color:#0f172a;}
-  .wrap{max-width:480px;margin:0 auto;}
-  .proposal{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,0.08);}
-  .proposal-header{background:linear-gradient(135deg,#2563eb,#1d4ed8);padding:22px 20px;color:#fff;}
-  .brand{font-size:20px;font-weight:800;}
-  .tagline{font-size:12px;color:#dbeafe;margin-top:2px;}
-  .proposal-numero{font-size:11px;color:#bfdbfe;margin-top:6px;}
-  .proposal-items{padding:6px 20px 4px;}
-  .proposal-item{padding:12px 0;border-bottom:1px solid #e2e8f0;}
-  .proposal-item .titulo{font-weight:700;font-size:14px;}
-  .proposal-item .detalhe{font-size:12px;color:#64748b;margin-top:2px;}
-  .proposal-item .preco{font-weight:700;color:#2563eb;font-size:14px;margin-top:6px;text-align:right;}
-  .proposal-total{margin:10px 20px 0;padding:16px;border-radius:10px;background:#0f172a;color:#fff;display:flex;justify-content:space-between;align-items:center;}
-  .proposal-total .lbl{font-size:12px;color:#cbd5e1;text-transform:uppercase;}
-  .proposal-total .val{font-size:22px;font-weight:800;color:#f59e0b;}
-  .proposal-total-desconto{margin:8px 20px 0;padding:16px;border-radius:10px;background:#166534;color:#fff;display:flex;justify-content:space-between;align-items:center;}
-  .proposal-total-desconto .val{font-size:22px;font-weight:800;color:#fff;}
-  .proposal-condicoes{margin:16px 20px 0;padding:14px 16px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11.5px;color:#475569;line-height:1.6;}
-  .proposal-condicoes b{display:block;color:#0f172a;font-size:12.5px;margin-bottom:4px;}
-  .proposal-footer{padding:16px 20px 4px;font-size:11px;color:#64748b;line-height:1.5;}
-  .proposal-marca{padding:10px 20px 18px;font-size:10px;color:#94a3b8;text-align:center;border-top:1px solid #e2e8f0;margin-top:4px;} .proposal-marca .marca-by{font-size:.9em;opacity:.85;}
-  .print-btn{width:100%;padding:13px;margin-top:16px;border-radius:10px;border:none;background:#2563eb;color:#fff;font-size:14px;font-weight:700;cursor:pointer;}
-  @media print{.no-print{display:none !important;}body{background:#fff;padding:0;}}
-  </style></head><body><div class="wrap"><div class="proposal">
-  <div class="proposal-header"><div class="brand">${esc(empresaAtual.nome_empresa)}</div><div class="tagline">Orçamento de serviço</div><div class="proposal-numero">${esc(d.numero)}</div></div>
-  <div class="proposal-items">${d.itemsHtml}</div>
-  <div class="proposal-total"><span class="lbl">Total</span><span class="val">${d.totalFormatado}</span></div>
-  ${d.temDesconto ? `<div class="proposal-total-desconto"><span class="lbl">À vista</span><span class="val">${d.totalComDescontoFormatado}</span></div>` : ''}
-  <div class="proposal-condicoes">${d.condicoesHtml}</div>
-  <div class="proposal-footer">${d.footerText}<br>${d.empresaHtml}</div>
-  <div class="proposal-marca">feito no Cosmos Clima <span class="marca-by">by Estelar</span></div>
-  </div><button class="print-btn no-print" onclick="window.print()">Salvar / imprimir PDF</button></div></body></html>`;
+  const emp = empresaAtual.precos.dadosEmpresa || {};
+  const numeroCurto = String(d.numero || '').replace(/^Orçamento nº\s*/i, '');
+  const contatos = [emp.telefone, emp.email].filter(Boolean).map(esc).join(' &nbsp;·&nbsp; ');
+  const linhasEmp = [emp.cnpj ? 'CNPJ ' + esc(emp.cnpj) : '', emp.endereco ? esc(emp.endereco) : '', contatos].filter(Boolean).map(l => `<div>${l}</div>`).join('');
+  const linhas = d.itens.length
+    ? d.itens.map((it, i) => `<tr><td class="c-n">${i + 1}</td><td class="c-d"><div class="t">${esc(it.titulo)}</div><div class="s">${esc(it.detalhe)}</div></td><td class="c-v">${esc(it.valor)}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="vazio">Nenhum item adicionado.</td></tr>';
+  const pct = String(d.descontoPercentual).replace('.', ',');
+  const totais = d.temDesconto
+    ? `<tr><td>Valor total dos serviços</td><td>${d.totalFormatado}</td></tr>
+       <tr class="desc"><td>Desconto à vista (${pct}%)</td><td>− ${d.descontoFormatado}</td></tr>
+       <tr class="final"><td>Total à vista</td><td>${d.totalComDescontoFormatado}</td></tr>`
+    : `<tr class="final"><td>Total</td><td>${d.totalFormatado}</td></tr>`;
+  const tituloDoc = `Orçamento ${numeroCurto}${d.nome ? ' — ' + d.nome : ''}`;
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(tituloDoc)}</title><style>
+  @page{size:A4;margin:14mm 14mm 16mm;}
+  *{box-sizing:border-box;}
+  html{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  body{margin:0;background:#e2e8f0;padding:20px 12px 40px;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:13px;line-height:1.5;}
+  .page{width:210mm;max-width:100%;margin:0 auto;background:#fff;padding:16mm 15mm 12mm;box-shadow:0 4px 24px rgba(15,23,42,.12);}
+  .head{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;}
+  .emp .nome{font-size:22px;font-weight:800;letter-spacing:-.3px;color:#0f172a;margin-bottom:4px;}
+  .emp div{font-size:11.5px;color:#64748b;}
+  .doc{text-align:right;flex-shrink:0;}
+  .doc .tag{display:inline-block;background:#1d4ed8;color:#fff;font-size:10.5px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase;padding:5px 11px;border-radius:4px;}
+  .doc .num{font-size:17px;font-weight:800;margin-top:8px;color:#0f172a;}
+  .barra{height:3px;background:linear-gradient(90deg,#1d4ed8,#f59e0b);border-radius:2px;margin:16px 0 18px;}
+  .info{display:grid;grid-template-columns:2fr 1fr 1fr;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;margin-bottom:22px;}
+  .info>div{padding:10px 14px;border-right:1px solid #e2e8f0;background:#f8fafc;}
+  .info>div:last-child{border-right:none;}
+  .info .k{font-size:9.5px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#64748b;}
+  .info .v{font-size:14px;font-weight:700;margin-top:2px;word-break:break-word;}
+  h2{font-size:10.5px;font-weight:800;letter-spacing:1.3px;text-transform:uppercase;color:#1d4ed8;margin:0 0 8px;}
+  table.itens{width:100%;border-collapse:collapse;}
+  table.itens thead{display:table-header-group;}
+  table.itens th{background:#0f172a;color:#fff;font-size:10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;padding:9px 12px;text-align:left;}
+  table.itens th.c-v{text-align:right;}
+  table.itens td{padding:12px;border-bottom:1px solid #e2e8f0;vertical-align:top;}
+  table.itens tr{break-inside:avoid;page-break-inside:avoid;}
+  .c-n{width:34px;color:#94a3b8;font-weight:700;}
+  .c-d .t{font-weight:700;font-size:13.5px;}
+  .c-d .s{color:#64748b;font-size:12px;margin-top:2px;}
+  .c-v{width:130px;text-align:right;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums;}
+  .vazio{text-align:center;color:#94a3b8;padding:20px !important;}
+  .totais{display:flex;justify-content:flex-end;margin-top:14px;break-inside:avoid;page-break-inside:avoid;}
+  .totais table{width:300px;border-collapse:collapse;}
+  .totais td{padding:7px 12px;font-size:13px;color:#475569;}
+  .totais td:last-child{text-align:right;font-weight:700;color:#0f172a;font-variant-numeric:tabular-nums;white-space:nowrap;}
+  .totais tr.desc td{color:#166534;}
+  .totais tr.desc td:last-child{color:#166534;}
+  .totais tr.final td{background:#0f172a;color:#fff;font-size:15px;font-weight:800;padding:12px;}
+  .totais tr.final td:last-child{color:#f59e0b;font-size:18px;}
+  .totais tr.final td:first-child{border-radius:8px 0 0 8px;}
+  .totais tr.final td:last-child{border-radius:0 8px 8px 0;}
+  .cond{margin-top:24px;break-inside:avoid;page-break-inside:avoid;}
+  .cond ul{margin:0;padding:12px 16px 12px 30px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12px;color:#475569;}
+  .cond li{margin:3px 0;}
+  .cond li b{color:#0f172a;}
+  .aceite{margin-top:34px;display:grid;grid-template-columns:1fr 1fr;gap:36px;break-inside:avoid;page-break-inside:avoid;}
+  .aceite .lin{border-top:1px solid #0f172a;padding-top:6px;font-size:11.5px;color:#475569;text-align:center;min-height:46px;}
+  .aceite .lin b{display:block;color:#0f172a;font-size:12px;}
+  .rodape{margin-top:28px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:10.5px;color:#94a3b8;text-align:center;line-height:1.6;}
+  .rodape b{color:#64748b;}
+  .no-print{max-width:210mm;margin:16px auto 0;}
+  .print-btn{width:100%;padding:14px;border-radius:10px;border:none;background:#1d4ed8;color:#fff;font-size:15px;font-weight:700;cursor:pointer;}
+  .dica{text-align:center;font-size:12px;color:#64748b;margin-top:8px;}
+  @media (max-width:640px){
+    .page{padding:20px 16px;}
+    .head{flex-direction:column;}
+    .doc{text-align:left;}
+    .info{grid-template-columns:1fr;}
+    .info>div{border-right:none;border-bottom:1px solid #e2e8f0;}
+    .info>div:last-child{border-bottom:none;}
+    .c-v{width:96px;}
+    .aceite{grid-template-columns:1fr;gap:28px;}
+  }
+  @media print{
+    body{background:#fff;padding:0;font-size:12.5px;}
+    .page{width:auto;max-width:none;margin:0;padding:0;box-shadow:none;}
+    .no-print{display:none !important;}
+    .head{display:flex;flex-direction:row;}
+    .doc{text-align:right;}
+    .info{grid-template-columns:2fr 1fr 1fr;}
+    .info>div{border-right:1px solid #e2e8f0;border-bottom:none;}
+    .info>div:last-child{border-right:none;}
+    .aceite{grid-template-columns:1fr 1fr;gap:36px;}
+  }
+  </style></head><body>
+  <div class="page">
+    <div class="head">
+      <div class="emp"><div class="nome">${esc(empresaAtual.nome_empresa)}</div>${linhasEmp}</div>
+      <div class="doc"><div class="tag">Proposta comercial</div><div class="num">Nº ${esc(numeroCurto)}</div></div>
+    </div>
+    <div class="barra"></div>
+    <div class="info">
+      <div><div class="k">Cliente</div><div class="v">${d.nome ? esc(d.nome) : '—'}</div></div>
+      <div><div class="k">Emissão</div><div class="v">${esc(d.emitidoFmt)}</div></div>
+      <div><div class="k">Válida até</div><div class="v">${esc(d.validadeAteFmt)}</div></div>
+    </div>
+    <h2>Serviços</h2>
+    <table class="itens">
+      <thead><tr><th class="c-n">#</th><th>Descrição</th><th class="c-v">Valor</th></tr></thead>
+      <tbody>${linhas}</tbody>
+    </table>
+    <div class="totais"><table>${totais}</table></div>
+    <div class="cond">
+      <h2>Condições comerciais</h2>
+      <ul>
+        <li><b>Pagamento:</b> combinado na confirmação do serviço.</li>
+        <li><b>Garantia:</b> 90 dias sobre a mão de obra executada.</li>
+        <li><b>Validade:</b> esta proposta é válida por ${esc(d.validade)} dias, até ${esc(d.validadeAteFmt)}.</li>
+        <li><b>Vistoria:</b> valores sujeitos a confirmação técnica durante a vistoria no local.</li>
+        ${d.temDesconto ? '<li><b>Desconto:</b> o valor à vista já reflete a política de desconto vigente.</li>' : ''}
+      </ul>
+    </div>
+    <div class="aceite">
+      <div class="lin"><b>${d.nome ? esc(d.nome) : 'Cliente'}</b>De acordo — data: ____/____/______</div>
+      <div class="lin"><b>${esc(empresaAtual.nome_empresa)}</b>Responsável</div>
+    </div>
+    <div class="rodape"><b>${esc(empresaAtual.nome_empresa)}</b>${[emp.telefone, emp.email].filter(Boolean).length ? ' · ' + [emp.telefone, emp.email].filter(Boolean).map(esc).join(' · ') : ''}<br>Documento gerado em ${esc(new Date().toLocaleDateString('pt-BR'))} · feito no Cosmos Clima by Estelar</div>
+  </div>
+  <div class="no-print"><button class="print-btn" onclick="window.print()">Salvar / imprimir PDF</button><div class="dica">Na janela de impressão, escolha "Salvar como PDF".</div></div>
+  </body></html>`;
 }
 
 function avDadosParaSalvar(d) {
   return {
     items: avItems,
     numero: d.numero,
+    emitidoEm: d.emitidoEm,
+    itensCalc: d.itens.map(i => ({ titulo: i.titulo, detalhe: i.detalhe, valor: i.valorNum })),
     validadeDias: document.getElementById('avValidadeDias').value,
     desconto: { tipo: document.getElementById('avDescontoTipo').value, valor: document.getElementById('avDescontoValor').value }
   };
@@ -4741,8 +4988,10 @@ async function orcEditar(orcamentoId, clienteId) {
   renderAvulso(); // reinicia a calculadora (e zera avEdicao)
 
   avItems = (dados.items || []).map(it => Object.assign(novoItemAvulso(), it, { id: avNextId++ }));
+  avItems.forEach(it => { it.evaps = (it.evaps || []).map(ev => Object.assign({}, ev, { id: avNextId++ })); });
   if (!avItems.length) avItems = [novoItemAvulso()];
   avOrcamentoNumero = dados.numero || null;
+  avEmitidoEm = dados.emitidoEm || orc.created_at || null;
   avOrcamentoSalvoId = orc.id;
   avEdicao = { id: orc.id, clienteId: orc.cliente_id || clienteId, nome: orc.nome_cliente || '', osId: os ? os.id : null, pago: !!(os && os.pago) };
   document.getElementById('avValidadeDias').value = dados.validadeDias || 7;
@@ -4848,18 +5097,39 @@ function ligarEventosAvulso() {
   document.getElementById('avItemsContainer').addEventListener('input', (e) => {
     const id = parseInt(e.target.getAttribute('data-id'));
     const field = e.target.getAttribute('data-field');
-    if (!id || !field) return;
+    const evapField = e.target.getAttribute('data-evap-field');
+    if (!id || (!field && !evapField)) return;
     const it = avItems.find(i => i.id === id);
     if (!it) return;
+    if (evapField) {
+      const ev = (it.evaps || []).find(x => x.id === parseInt(e.target.getAttribute('data-evap-id')));
+      if (!ev) return;
+      ev[evapField] = evapField === 'tipo' ? e.target.value : (parseFloat(e.target.value) || 0);
+      avCalcular();
+      return;
+    }
     if (field === 'suporte' || field === 'eletrica220') it[field] = e.target.checked;
-    else if (field === 'metros' || field === 'pecas' || field === 'extraValor') it[field] = parseFloat(e.target.value) || 0;
+    else if (field === 'metros' || field === 'pecas' || field === 'extraValor' || field === 'condBtus') it[field] = parseFloat(e.target.value) || 0;
     else it[field] = e.target.value;
-    if (field === 'tipo') avRenderItems(); else avCalcular();
+    if (field === 'sistema') { avAplicarSistema(it); avRenderItems(); }
+    else if (field === 'tipo') avRenderItems();
+    else avCalcular();
   });
 
   document.getElementById('avItemsContainer').addEventListener('click', (e) => {
     const id = e.target.getAttribute('data-remove');
-    if (id) { avItems = avItems.filter(i => i.id !== parseInt(id)); avRenderItems(); }
+    if (id) { avItems = avItems.filter(i => i.id !== parseInt(id)); avRenderItems(); return; }
+    const addEv = e.target.getAttribute('data-add-evap');
+    if (addEv) {
+      const it = avItems.find(i => i.id === parseInt(addEv));
+      if (it) { it.evaps = it.evaps || []; it.evaps.push(avNovaEvap(it.sistema === 'vrf' ? 24000 : 9000)); avRenderItems(); }
+      return;
+    }
+    const rmEv = e.target.getAttribute('data-remove-evap');
+    if (rmEv) {
+      const it = avItems.find(i => i.id === parseInt(e.target.getAttribute('data-id')));
+      if (it) { it.evaps = (it.evaps || []).filter(x => x.id !== parseInt(rmEv)); avRenderItems(); }
+    }
   });
 
   document.querySelectorAll('#avEditor .price-grid input').forEach(el => {
