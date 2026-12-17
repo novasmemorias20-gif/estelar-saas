@@ -1265,7 +1265,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.12.17.4';
+const VERSAO_APP = '2026.12.17.3';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -4464,7 +4464,7 @@ async function osExcluir(osId) {
 
 let avItems = [];
 let avNextId = 1;
-let avSalvarTimeout = null;
+let avPrecosNaoSalvos = false; // preços do orçamento editados e ainda não gravados
 let avClientesCache = [];
 let avOrcamentoSalvoId = null;
 let avEmitidoEm = null; // data de emissão (ISO) preservada ao editar um orçamento salvo
@@ -4563,11 +4563,12 @@ function novoItemAvulso() {
   return { id: avNextId++, tipo: 'instalacao', sistema: 'split', porte: '12000', dificuldade: 'medio', metros: 3, suporte: false, eletrica220: false, condBtus: 18000, evaps: [], pecasDesc: '', pecas: 0, extraDesc: '', extraValor: 0 };
 }
 
-function renderAvulso(opcoes) {
+function renderAvulso() {
+  avPrecosNaoSalvos = false;
   avEdicao = null;
   avEmitidoEm = null;
   avClienteSelecionadoId = '';
-  const rascunho = (opcoes && opcoes.semRascunho) ? null : avRascunhoLer();
+  const rascunho = (arguments[0] && arguments[0].semRascunho) ? null : avRascunhoLer();
   avItems = rascunho ? rascunho.items : [novoItemAvulso()];
   const c = Object.assign({}, VALORES_PADRAO, empresaAtual.precos.config);
   const emp = empresaAtual.precos.dadosEmpresa;
@@ -4602,7 +4603,8 @@ function renderAvulso(opcoes) {
             <span>Materiais base — instalação (R$)</span><input type="number" id="materiaisInstalacao" value="${c.materiaisInstalacao}">
             <span>Insumos — manutenção/higienização (R$)</span><input type="number" id="materiaisManutencao" value="${c.materiaisManutencao}">
           </div>
-          <div class="note">Ajustes aqui são salvos automaticamente na sua conta.</div>
+          <div class="note" id="avPrecosStatus">Alterações nos preços só são gravadas ao tocar em "Salvar preços".</div>
+          <button class="btn" id="avSalvarPrecosBtn" type="button">Salvar preços</button>
           <div class="voltar-link" id="restaurarPadraoBtn" style="margin-top:8px;">Restaurar valores padrão de fábrica</div>
         </details>
       </div>
@@ -5238,20 +5240,27 @@ async function avSalvarOrcamento() {
   document.getElementById('avAgendarBox').classList.remove('hidden');
 }
 
-function avSalvarConfigDebounced() {
-  clearTimeout(avSalvarTimeout);
-  avSalvarTimeout = setTimeout(avSalvarConfig, 800);
+function avMarcarPrecosNaoSalvos() {
+  avPrecosNaoSalvos = true;
+  const status = document.getElementById('avPrecosStatus');
+  if (status) status.textContent = 'Alterações não salvas — toque em "Salvar preços" para gravar.';
 }
 
+// Só grava quando o usuário toca em "Salvar preços" (nada é salvo ao digitar).
 async function avSalvarConfig() {
   const c = avCfg()._raw;
   const dadosEmpresa = empresaAtual.precos.dadosEmpresa || {};
-  if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Ajuste de novo com conexão.', 'erro'); return; }
+  if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Toque em "Salvar preços" de novo com conexão.', 'erro'); return; }
   const precosAnteriores = empresaAtual.precos;
-  const novosPrecos = { config: c, dadosEmpresa };
+  // Preserva as outras chaves de precos (ex.: pmoc do contrato), como já faz o ctSalvarConfig.
+  const novosPrecos = Object.assign({}, empresaAtual.precos, { config: c, dadosEmpresa });
   const { error } = await supabaseClient.from('empresas').update({ precos: novosPrecos }).eq('id', empresaAtual.id);
   if (error) { mostrarToast('Erro ao salvar os valores. Tente novamente.', 'erro'); empresaAtual.precos = precosAnteriores; return; }
   empresaAtual.precos = novosPrecos;
+  avPrecosNaoSalvos = false;
+  const status = document.getElementById('avPrecosStatus');
+  if (status) status.textContent = 'Preços salvos.';
+  mostrarToast('Preços salvos.', 'ok');
 }
 
 function ligarEventosAvulso() {
@@ -5295,12 +5304,17 @@ function ligarEventosAvulso() {
     }
   });
 
-  document.querySelectorAll('#avEditor .price-grid input').forEach(el => {
-    el.addEventListener('input', () => { avCalcular(); avSalvarConfigDebounced(); });
+  // Só os campos da tabela de preços marcam alteração pendente (o desconto à vista, que
+  // também fica num .price-grid, não é configuração de preço e não deve gravar nada).
+  Object.keys(VALORES_PADRAO).forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', () => { avCalcular(); avMarcarPrecosNaoSalvos(); });
   });
+  document.getElementById('avSalvarPrecosBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, avSalvarConfig));
   document.getElementById('restaurarPadraoBtn').addEventListener('click', () => {
     Object.keys(VALORES_PADRAO).forEach(id => { document.getElementById(id).value = VALORES_PADRAO[id]; });
-    avCalcular(); avSalvarConfig();
+    avCalcular(); avMarcarPrecosNaoSalvos();
+    mostrarToast('Valores padrão preenchidos — toque em "Salvar preços" para gravar.', 'ok');
   });
 
   document.getElementById('avDescontoTipo').addEventListener('input', avCalcular);
@@ -5385,7 +5399,7 @@ let ctEquipamentos = [];
 let ctContadorId = 0;
 let ctClientesCache = [];
 let ctContratoSalvoId = null;
-let ctSalvarConfigTimeout = null;
+let ctPrecosNaoSalvos = false; // preços do contrato editados e ainda não gravados
 
 function ctNovoEquip(dados) {
   ctContadorId++;
@@ -5451,6 +5465,7 @@ function ctVisitasPorAno() {
 }
 
 function renderContrato() {
+  ctPrecosNaoSalvos = false;
   ctEquipamentos = [ctNovoEquip()];
   const conf = Object.assign({}, CT_VALORES_PADRAO, (empresaAtual.precos.pmoc || {}));
 
@@ -5501,7 +5516,7 @@ function renderContrato() {
       <div class="card">
         <details>
           <summary>Ajustar tabela de preços (valores médios editáveis)</summary>
-          <div class="note">Preço base = por visita, por equipamento. Ajuste aqui e o cálculo já atualiza.</div>
+          <div class="note">Preço base = por visita, por equipamento. Ajuste aqui e o cálculo já atualiza, mas os preços só são gravados ao tocar em "Salvar preços".</div>
           <div class="price-grid">
             <span>Base Split (R$)</span><input type="number" id="pBaseSplit" value="${conf.pBaseSplit}">
             <span>Base Cassete (R$)</span><input type="number" id="pBaseCassete" value="${conf.pBaseCassete}">
@@ -5516,6 +5531,8 @@ function renderContrato() {
             <span>R$ por km (ida e volta)</span><input type="number" step="0.5" id="pKm" value="${conf.pKm}">
             <span>Taxa fixa/visita (R$)</span><input type="number" id="pTaxaVisita" value="${conf.pTaxaVisita}">
           </div>
+          <div class="note" id="ctPrecosStatus">Nenhuma alteração pendente.</div>
+          <button class="btn" id="ctSalvarPrecosBtn" type="button">Salvar preços</button>
         </details>
       </div>
 
@@ -5643,18 +5660,34 @@ function ctCalcular() {
   else { badge.className = 'status-tag status-concluido'; badge.textContent = '< 5 TR — PMOC simplificado (sem RT/ART)'; }
 }
 
-function ctSalvarConfigDebounced() {
-  clearTimeout(ctSalvarConfigTimeout);
-  ctSalvarConfigTimeout = setTimeout(async () => {
-    const c = ctCfg();
-    if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Ajuste de novo com conexão.', 'erro'); return; }
-    const precosAnteriores = empresaAtual.precos;
-    const novosPrecos = Object.assign({}, empresaAtual.precos, { pmoc: c });
-    const { error } = await supabaseClient.from('empresas').update({ precos: novosPrecos }).eq('id', empresaAtual.id);
-    if (error) { mostrarToast('Erro ao salvar os valores. Tente novamente.', 'erro'); empresaAtual.precos = precosAnteriores; return; }
-    empresaAtual.precos = novosPrecos;
-  }, 800);
+function ctMarcarPrecosNaoSalvos() {
+  ctPrecosNaoSalvos = true;
+  const status = document.getElementById('ctPrecosStatus');
+  if (status) status.textContent = 'Alterações não salvas — toque em "Salvar preços" para gravar.';
 }
+
+// Só grava quando o usuário toca em "Salvar preços" (nada é salvo ao digitar).
+async function ctSalvarConfig() {
+  const c = ctCfg();
+  if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Toque em "Salvar preços" de novo com conexão.', 'erro'); return; }
+  const precosAnteriores = empresaAtual.precos;
+  const novosPrecos = Object.assign({}, empresaAtual.precos, { pmoc: c });
+  const { error } = await supabaseClient.from('empresas').update({ precos: novosPrecos }).eq('id', empresaAtual.id);
+  if (error) { mostrarToast('Erro ao salvar os valores. Tente novamente.', 'erro'); empresaAtual.precos = precosAnteriores; return; }
+  empresaAtual.precos = novosPrecos;
+  ctPrecosNaoSalvos = false;
+  const status = document.getElementById('ctPrecosStatus');
+  if (status) status.textContent = 'Preços salvos.';
+  mostrarToast('Preços salvos.', 'ok');
+}
+
+// Avisa ao fechar/recarregar a página com preços editados e não salvos (só se o
+// editor correspondente ainda estiver na tela).
+window.addEventListener('beforeunload', (e) => {
+  const pendente = (avPrecosNaoSalvos && document.getElementById('avPrecosStatus')) ||
+    (ctPrecosNaoSalvos && document.getElementById('ctPrecosStatus'));
+  if (pendente) { e.preventDefault(); e.returnValue = ''; }
+});
 
 function ligarEventosContrato() {
   document.getElementById('ctAddEquipBtn').addEventListener('click', () => { ctEquipamentos.push(ctNovoEquip()); ctRenderEquip(); });
@@ -5703,9 +5736,12 @@ function ligarEventosContrato() {
     ctCalcular();
   });
   document.getElementById('ctFreqCustom').addEventListener('input', ctCalcular);
-  document.querySelectorAll('#ctEditor .price-grid input').forEach(el => {
-    if (el.id) el.addEventListener('input', () => { ctCalcular(); ctSalvarConfigDebounced(); });
+  // Só os campos da tabela de preços marcam alteração pendente.
+  Object.keys(CT_VALORES_PADRAO).forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', () => { ctCalcular(); ctMarcarPrecosNaoSalvos(); });
   });
+  document.getElementById('ctSalvarPrecosBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, ctSalvarConfig));
 
   document.getElementById('ctClienteSelect').addEventListener('change', (e) => {
     const c = ctClientesCache.find(c => c.id === e.target.value);
