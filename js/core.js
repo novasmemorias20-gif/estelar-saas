@@ -1265,7 +1265,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.11.30.2';
+const VERSAO_APP = '2026.12.17.1';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -1545,10 +1545,16 @@ async function renderInicio() {
   const conteudo = document.getElementById("conteudo");
   conteudo.innerHTML = '<div class="card"><p class="vazio">Carregando...</p></div>';
 
-  const [{ data: osData }, { data: clientesData }, { data: agendaConcluida }, { count: orcamentosCount }, { count: contratosCount }] = await Promise.all([
+  // Intervalo de hoje e amanhã no fuso local do aparelho (mesmo padrão de agRenderDia):
+  // monta as datas locais e converte para ISO, sem deslocar o dia.
+  const agoraInicio = new Date();
+  const inicioHoje = new Date(agoraInicio.getFullYear(), agoraInicio.getMonth(), agoraInicio.getDate(), 0, 0, 0);
+  const fimAmanha = new Date(agoraInicio.getFullYear(), agoraInicio.getMonth(), agoraInicio.getDate() + 1, 23, 59, 59);
+  const [{ data: osData }, { data: clientesData }, { data: agendaConcluida }, { data: agendaHojeAmanha }, { count: orcamentosCount }, { count: contratosCount }] = await Promise.all([
     supabaseClient.from('ordens_servico').select('id,status,valor,pago,data_pagamento,descricao,created_at,clientes(nome)').eq('empresa_id', empresaAtual.id).order('created_at', { ascending: false }),
     supabaseClient.from('clientes').select('id,nome,intervalo_retorno_dias').eq('empresa_id', empresaAtual.id),
     supabaseClient.from('agenda').select('cliente_id,data_hora').eq('empresa_id', empresaAtual.id).eq('status', 'concluido').order('data_hora', { ascending: false }),
+    supabaseClient.from('agenda').select('id,cliente_id,titulo,tipo,data_hora,status,clientes(nome)').eq('empresa_id', empresaAtual.id).neq('status', 'cancelado').gte('data_hora', inicioHoje.toISOString()).lte('data_hora', fimAmanha.toISOString()).order('data_hora'),
     supabaseClient.from('orcamentos').select('id', { count: 'exact', head: true }).eq('empresa_id', empresaAtual.id),
     supabaseClient.from('contratos').select('id', { count: 'exact', head: true }).eq('empresa_id', empresaAtual.id)
   ]);
@@ -1597,6 +1603,24 @@ async function renderInicio() {
         </div>`;
       }).join('')
     : '<p class="vazio">Nenhuma visita vencida ou próxima nos próximos 15 dias.</p>';
+
+  const compromissosHtml = (agendaHojeAmanha || []).length
+    ? (agendaHojeAmanha || []).map(a => {
+        const d = new Date(a.data_hora);
+        const ehHoje = d.getFullYear() === hojeSemHora.getFullYear() && d.getMonth() === hojeSemHora.getMonth() && d.getDate() === hojeSemHora.getDate();
+        const diaLabel = ehHoje ? 'Hoje' : 'Amanhã';
+        const hora = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+        const nome = a.clientes ? a.clientes.nome : (a.titulo || 'Sem cliente');
+        const detalhe = a.clientes && a.titulo ? `${agTipoLabel(a.tipo)} · ${a.titulo}` : agTipoLabel(a.tipo);
+        return `<div class="lista-item" ${a.cliente_id ? `style="cursor:pointer;" data-ir-cliente="${a.cliente_id}"` : ''}>
+          <div class="info">
+            <div class="titulo-item">${esc(nome)}</div>
+            <div class="sub-item">${diaLabel} às ${hora} · ${esc(detalhe)}</div>
+          </div>
+          <span class="status-tag status-${esc(a.status)}">${esc(a.status)}</span>
+        </div>`;
+      }).join('')
+    : '<p class="vazio">Nenhum compromisso hoje ou amanhã.</p>';
 
   const oculto = localStorage.getItem(FINANCEIRO_OCULTO_KEY) === '1';
   const financeiroConteudo = oculto
@@ -1718,6 +1742,11 @@ async function renderInicio() {
       <div id="financeiroConteudo">${financeiroConteudo}</div>
     </div>
     ${isDesktop ? '</div>' : ''}
+
+    <div class="card">
+      <div class="card-titulo"><div class="card-icon-chip chip-azul"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONE_CALENDARIO_CHECK}</svg></div><h3>Hoje e amanhã</h3></div>
+      ${compromissosHtml}
+    </div>
 
     <div class="card">
       <div class="card-titulo"><div class="card-icon-chip chip-ambar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONE_CALENDARIO_CHECK}</svg></div><h3>Clientes — visitas vencidas ou próximas</h3></div>
