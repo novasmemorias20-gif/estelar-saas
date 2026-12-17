@@ -1265,7 +1265,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.12.17.1';
+const VERSAO_APP = '2026.12.17.2';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -3695,7 +3695,7 @@ function ctItemDescricao(e) {
 }
 
 async function agRenderOS(card) {
-  let clienteInfo = null, clienteId = null, origemLabel = '', origemValor = null, itensPreview = [], osExistente = null;
+  let clienteInfo = null, clienteId = null, origemLabel = '', origemValor = null, itensPreview = [], osExistente = null, orcDesconto = null;
 
   if (osContexto.osId) {
     const { data: osDireta } = await supabaseClient.from('ordens_servico').select('*').eq('id', osContexto.osId).maybeSingle();
@@ -3714,6 +3714,16 @@ async function agRenderOS(card) {
       clienteInfo = orc.clientes; clienteId = orc.cliente_id;
       origemLabel = esc((orc.dados && orc.dados.numero) || 'Orçamento avulso');
       origemValor = orc.valor_total;
+      // Desconto à vista salvo no orçamento (dados.desconto): reaproveita pra mostrar
+      // na OS o valor cheio, o desconto e o valor à vista a cobrar.
+      if (orc.dados && orc.dados.desconto && orc.valor_total > 0) {
+        const dv = parseFloat(orc.dados.desconto.valor) || 0;
+        let dValor = 0, dPct = 0;
+        if (orc.dados.desconto.tipo === 'percentual') { dPct = dv; dValor = orc.valor_total * (dv / 100); }
+        else { dValor = dv; dPct = orc.valor_total > 0 ? (dv / orc.valor_total) * 100 : 0; }
+        if (dValor > orc.valor_total) dValor = orc.valor_total;
+        if (dValor > 0) orcDesconto = { valor: dValor, percentual: Math.round(dPct * 100) / 100, totalComDesconto: orc.valor_total - dValor };
+      }
       const cfg = construirConfigEstruturado(empresaAtual.precos.config);
       itensPreview = ((orc.dados && orc.dados.items) || []).map(it => {
         const d = avItemDescricaoCliente(it);
@@ -3816,7 +3826,7 @@ async function agRenderOS(card) {
         </div>`).join('')
     : '<p class="vazio">Sem detalhes salvos deste serviço.</p>';
 
-  const valorInicial = osExistente ? osExistente.valor : valorOrigem;
+  const valorInicial = osExistente ? osExistente.valor : (orcDesconto ? orcDesconto.totalComDesconto : valorOrigem);
   const formasPagamento = [
     ['dinheiro', 'Dinheiro'], ['pix', 'PIX'], ['debito', 'Cartão de débito'], ['credito', 'Cartão de crédito'],
     ['transferencia', 'Transferência'], ['boleto', 'Boleto'], ['combinar', 'A combinar']
@@ -3828,6 +3838,9 @@ async function agRenderOS(card) {
       <h3 style="font-size:15px;">Serviço</h3>
       ${itensHtml}
       <div class="item-subtotal" style="margin-top:8px; padding-top:10px;"><span>Total orçado</span><b>${money(valorOrigem)}</b></div>
+      ${orcDesconto ? `
+      <div class="item-subtotal"><span>Desconto à vista (${String(orcDesconto.percentual).replace('.', ',')}%)</span><b>− ${money(orcDesconto.valor)}</b></div>
+      <div class="item-subtotal"><span>À vista (a cobrar)</span><b>${money(orcDesconto.totalComDesconto)}</b></div>` : ''}
     </div>
     ${equipamentosOsHtml}
     <div class="card">
@@ -3839,7 +3852,7 @@ async function agRenderOS(card) {
       </select>` : ''}
       <label>Valor final da OS (R$)</label>
       <input type="number" id="osValor" value="${valorInicial}">
-      <div class="note">Ajuste aqui se o valor combinado com o cliente ficou diferente do orçado.</div>
+      <div class="note">${orcDesconto && !osExistente ? 'Já preenchido com o valor à vista (com desconto). Ajuste se o combinado com o cliente for outro valor.' : 'Ajuste aqui se o valor combinado com o cliente ficou diferente do orçado.'}</div>
       ${!osExistente ? `
       <label>Data e hora do serviço</label>
       <input type="datetime-local" id="osDataHoraCriacao">
