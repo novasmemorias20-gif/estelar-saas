@@ -1265,7 +1265,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.12.17.5';
+const VERSAO_APP = '2026.12.17.6';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -1988,6 +1988,113 @@ function finHojeISO() {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
 
+// ===== Custo por OS =====
+// Custo de OS é uma despesa comum com vínculo (despesas.os_id): entra no
+// Financeiro uma única vez, sem duplicar. Requer a migration
+// supabase/migrations/20261217_despesas_os_id.sql aplicada no Supabase.
+// Sem a coluna, a tela avisa e não grava nada (degradação segura).
+function osCustosErroSemColuna(error) {
+  if (!error) return false;
+  const txt = String(error.message || '') + ' ' + String(error.details || '') + ' ' + String(error.hint || '');
+  return error.code === '42703' || error.code === 'PGRST204' || /os_id/.test(txt);
+}
+function osCustosCardHtml() {
+  return `
+    <div class="card" id="osCustosCard">
+      <h3 style="font-size:15px;">Custos desta OS</h3>
+      <p class="note" style="margin-top:-4px;">Material, combustível, transporte e outros gastos do serviço. Cada custo lançado aqui também entra como despesa no Financeiro — uma vez só, sem duplicar.</p>
+      <div id="osCustosCorpo"><p class="vazio">Carregando custos...</p></div>
+    </div>`;
+}
+async function ligarEventosCustosOS(osExistente) {
+  if (modoFuncionario) return; // ajudante não vê custos/lucro (conta principal apenas)
+  const corpo = document.getElementById('osCustosCorpo');
+  if (!corpo || !osExistente) return;
+  const valorCobrado = parseFloat(osExistente.valor) || 0;
+
+  const renderizar = (custos) => {
+    const totalCustos = custos.reduce((s, c) => s + (parseFloat(c.valor) || 0), 0);
+    const lucro = valorCobrado - totalCustos;
+    const margem = valorCobrado > 0 ? Math.round((lucro / valorCobrado) * 100) : null;
+    const linhas = custos.length ? custos.map(c => `
+        <div class="lista-item">
+          <div class="info">
+            <div class="titulo-item">${esc(c.descricao)}</div>
+            <div class="sub-item">${esc(finDespCategoria(c.categoria).label)} · ${finParseDataLocal(c.data_despesa).toLocaleDateString('pt-BR')}</div>
+          </div>
+          <span style="font-weight:800; color:var(--erro); font-family:'Manrope',sans-serif;">${money(parseFloat(c.valor) || 0)}</span>
+          <div class="acoes"><button class="icon-btn perigo" data-os-custo-del="${esc(c.id)}" title="Excluir custo">✕</button></div>
+        </div>`).join('') : '<p class="vazio">Nenhum custo lançado nesta OS ainda.</p>';
+    corpo.innerHTML = `
+      ${linhas}
+      <div class="item-subtotal" style="margin-top:8px; padding-top:10px;"><span>Valor cobrado</span><b>${money(valorCobrado)}</b></div>
+      <div class="item-subtotal"><span>Total de custos</span><b>− ${money(totalCustos)}</b></div>
+      <div class="item-subtotal"><span>Lucro da OS${margem != null ? ' (' + margem + '%)' : ''}</span><b style="color:${lucro >= 0 ? 'var(--sucesso)' : 'var(--erro)'};">${money(lucro)}</b></div>
+      <div style="margin-top:14px; padding:12px; border:1.5px solid var(--cinza-linha); border-radius:12px;">
+        <label>Descrição do custo</label><input type="text" id="osCustoDesc" placeholder="Ex.: tubo de cobre, gasolina, ajudante">
+        <label>Categoria</label>
+        <select id="osCustoCategoria">${FIN_DESP_CATEGORIAS.map(c => `<option value="${c.chave}">${esc(c.label)}</option>`).join('')}</select>
+        <label>Valor (R$)</label><input type="number" id="osCustoValor" step="0.01" min="0" inputmode="decimal" placeholder="0,00">
+        <label>Data</label><input type="date" id="osCustoData" value="${finHojeISO()}">
+        <div class="msg" id="osCustoMsg"></div>
+        <button class="btn btn-secundario" id="osCustoAdicionarBtn" style="margin-top:8px;">+ Adicionar custo</button>
+      </div>`;
+    corpo.querySelectorAll('[data-os-custo-del]').forEach(el => el.addEventListener('click', async (e) => {
+      if (!(await confirmarAcao('Excluir este custo? Ele também sai das despesas do Financeiro.', { titulo: 'Excluir custo', textoConfirmar: 'Excluir' }))) return;
+      const { data, error } = await supabaseClient.from('despesas').delete()
+        .eq('id', el.getAttribute('data-os-custo-del')).eq('empresa_id', empresaAtual.id).select('id');
+      if (error || !data || !data.length) { mostrarToast('Erro ao excluir o custo.', 'erro'); return; }
+      mostrarToast('Custo excluído.', 'sucesso');
+      await carregar();
+    }));
+    document.getElementById('osCustoAdicionarBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, adicionar));
+  };
+
+  const adicionar = async () => {
+    const msg = document.getElementById('osCustoMsg');
+    const descricao = document.getElementById('osCustoDesc').value.trim();
+    const valor = parseFloat(document.getElementById('osCustoValor').value);
+    const dataDesp = document.getElementById('osCustoData').value;
+    if (!descricao) { msg.className = 'msg erro'; msg.textContent = 'Informe a descrição do custo.'; marcarCampoInvalido(document.getElementById('osCustoDesc')); return; }
+    if (!(valor > 0)) { msg.className = 'msg erro'; msg.textContent = 'Informe um valor maior que zero.'; marcarCampoInvalido(document.getElementById('osCustoValor')); return; }
+    if (!dataDesp) { msg.className = 'msg erro'; msg.textContent = 'Informe a data.'; marcarCampoInvalido(document.getElementById('osCustoData')); return; }
+    const { error } = await supabaseClient.from('despesas').insert({
+      empresa_id: empresaAtual.id,
+      os_id: osExistente.id,
+      descricao,
+      categoria: document.getElementById('osCustoCategoria').value,
+      valor: Math.round(valor * 100) / 100,
+      data_despesa: dataDesp
+    });
+    if (error) {
+      console.error('Erro ao salvar custo da OS:', error);
+      msg.className = 'msg erro';
+      // Sem a coluna os_id nada foi gravado; os valores ficam no formulário.
+      msg.textContent = osCustosErroSemColuna(error)
+        ? 'Custo não salvo: falta aplicar a migration de custo por OS no Supabase (arquivo supabase/migrations/20261217_despesas_os_id.sql). O que você digitou continua aqui.'
+        : 'Não foi possível salvar o custo. Confira a conexão e tente de novo — o que você digitou continua aqui.';
+      return;
+    }
+    mostrarToast('Custo lançado nesta OS e no Financeiro.', 'sucesso');
+    await carregar();
+  };
+
+  const carregar = async () => {
+    const { data, error } = await supabaseClient.from('despesas')
+      .select('*').eq('empresa_id', empresaAtual.id).eq('os_id', osExistente.id)
+      .order('data_despesa', { ascending: false });
+    if (error) {
+      corpo.innerHTML = osCustosErroSemColuna(error)
+        ? '<p class="vazio">Custo por OS ainda não ativado neste banco: falta aplicar a migration <b>supabase/migrations/20261217_despesas_os_id.sql</b> no Supabase (SQL Editor). Nada foi alterado — depois de aplicar, abra esta OS de novo.</p>'
+        : '<p class="vazio">Não foi possível carregar os custos desta OS. Verifique a conexão e abra a OS de novo.</p>';
+      return;
+    }
+    renderizar(data || []);
+  };
+
+  await carregar();
+}
+
 let _finChartMeses = null, _finChartTipos = null;
 function finDestruirGraficos() {
   if (_finChartMeses) { _finChartMeses.destroy(); _finChartMeses = null; }
@@ -2153,7 +2260,7 @@ async function abrirFinanceiroDetalhado(mesOffset = 0, filtro = 'todos', tipo = 
         <div class="lista-item" style="cursor:pointer;" data-desp-editar="${esc(d.id)}">
           <div class="info">
             <div class="titulo-item">${esc(d.descricao)}</div>
-            <div class="sub-item">${esc(cat.label)} · ${d._data.toLocaleDateString('pt-BR')}${forma ? ' · ' + esc(forma.label) : ''}</div>
+            <div class="sub-item">${esc(cat.label)} · ${d._data.toLocaleDateString('pt-BR')}${forma ? ' · ' + esc(forma.label) : ''}${d.os_id ? ' · custo de OS' : ''}</div>
           </div>
           <span style="font-weight:800; color:var(--erro); font-family:'Manrope',sans-serif;">${money(d._valor)}</span>
           <div class="acoes"><button class="icon-btn perigo" data-desp-del="${esc(d.id)}" title="Excluir despesa">✕</button></div>
@@ -3843,6 +3950,7 @@ async function agRenderOS(card) {
       <div class="item-subtotal"><span>À vista (a cobrar)</span><b>${money(orcDesconto.totalComDesconto)}</b></div>` : ''}
     </div>
     ${equipamentosOsHtml}
+    ${osExistente && !modoFuncionario ? osCustosCardHtml() : ''}
     <div class="card">
       ${osExistente ? `<label>Status</label>
       <select id="osStatus">
@@ -3893,6 +4001,10 @@ async function agRenderOS(card) {
   document.getElementById('osSalvarBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, () => osSalvar(osExistente ? osExistente.id : null)));
   document.getElementById('osExcluirBtn')?.addEventListener('click', (e) => comCarregamento(e.currentTarget, () => osExcluir(osExistente.id), 'Excluindo...'));
   document.getElementById('osConfirmarAgendaBtn')?.addEventListener('click', () => osConfirmarAgendamento(osExistente.id));
+  // Custos/lucro são só da conta principal: ajudante (modoFuncionario) nunca
+  // vê nem lança — ele já usa telas próprias (renderFuncOsDetalhe) sem valores,
+  // e aqui a trava é dupla, inclusive sem consultar despesas.
+  if (osExistente && !modoFuncionario) ligarEventosCustosOS(osExistente);
   if (osExistente) ligarEventosRelatorio(osExistente, clienteInfo);
   if (osExistente && !osExistente.pago) ligarEventosCobrancaPix(osExistente, clienteInfo);
 
