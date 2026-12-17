@@ -1265,7 +1265,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.12.17.5';
+const VERSAO_APP = '2026.12.17.3';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -4464,11 +4464,98 @@ async function osExcluir(osId) {
 
 let avItems = [];
 let avNextId = 1;
-let avSalvarTimeout = null;
+let avPrecosNaoSalvos = false; // preços do orçamento editados e ainda não gravados
 let avClientesCache = [];
 let avOrcamentoSalvoId = null;
 let avEmitidoEm = null; // data de emissão (ISO) preservada ao editar um orçamento salvo
 let avEdicao = null; // { id, clienteId, nome, osId, pago } quando estamos editando um orçamento já salvo
+let avClienteSelecionadoId = ''; // cliente escolhido na proposta (o <select> só é populado ao gerar)
+
+/* Rascunho local do orçamento NOVO (não vale pra edição de orçamento salvo):
+   salvo automaticamente no aparelho (localStorage) enquanto edita, pra não perder
+   o trabalho ao sair da tela. A chave leva o id da empresa, então rascunho de outra
+   empresa nunca é restaurado aqui. Nada é gravado no banco como rascunho.
+   Limpo ao salvar o orçamento com sucesso ou ao descartar no aviso. */
+function avRascunhoChave() {
+  return empresaAtual && empresaAtual.id ? 'cosmos_rascunho_orcamento_v1:' + empresaAtual.id : null;
+}
+function avRascunhoLimpar() {
+  const chave = avRascunhoChave();
+  try { if (chave) localStorage.removeItem(chave); } catch (e) { /* aparelho sem storage: segue sem rascunho */ }
+  const banner = document.getElementById('avRascunhoBanner');
+  if (banner) banner.classList.add('hidden');
+}
+function avItemSemId(it) {
+  const copia = Object.assign({}, it); delete copia.id;
+  copia.evaps = (it.evaps || []).map(ev => { const e = Object.assign({}, ev); delete e.id; return e; });
+  return copia;
+}
+function avRascunhoAgendar() {
+  if (avEdicao) return; // edição de orçamento salvo não mexe no rascunho do novo
+  avRascunhoSalvar(); // síncrono e pequeno: sair da tela logo após digitar não perde a última alteração
+}
+function avRascunhoSalvar() {
+  const chave = avRascunhoChave();
+  if (!chave || avEdicao || !document.getElementById('avDescontoValor')) return;
+  const desconto = { tipo: document.getElementById('avDescontoTipo').value, valor: document.getElementById('avDescontoValor').value };
+  const clienteNome = document.getElementById('avClienteNome').value;
+  const validadeDias = document.getElementById('avValidadeDias').value;
+  // Formulário intocado (item padrão, sem desconto/cliente) não vira rascunho.
+  const padrao = avItemSemId({ tipo: 'instalacao', sistema: 'split', porte: '12000', dificuldade: 'medio', metros: 3, suporte: false, eletrica220: false, condBtus: 18000, evaps: [], pecasDesc: '', pecas: 0, extraDesc: '', extraValor: 0 });
+  const intocado = avItems.length === 1 && JSON.stringify(avItemSemId(avItems[0])) === JSON.stringify(padrao)
+    && !(parseFloat(desconto.valor) > 0) && !avClienteSelecionadoId && !clienteNome.trim()
+    && (!validadeDias || parseInt(validadeDias) === 7);
+  if (intocado) { avRascunhoLimpar(); return; }
+  try {
+    localStorage.setItem(chave, JSON.stringify({
+      empresaId: empresaAtual.id,
+      clienteId: avClienteSelecionadoId || '',
+      clienteNome: clienteNome,
+      validadeDias: validadeDias,
+      desconto: desconto,
+      items: avItems.map(avItemSemId),
+      salvoEm: new Date().toISOString()
+    }));
+  } catch (e) { /* storage cheio/indisponível: o orçamento segue normal, só sem rascunho */ }
+}
+// Lê e valida o rascunho desta empresa; devolve null se não houver ou estiver inválido.
+function avRascunhoLer() {
+  const chave = avRascunhoChave();
+  if (!chave) return null;
+  let r = null;
+  try { r = JSON.parse(localStorage.getItem(chave) || 'null'); } catch (e) { r = null; }
+  if (!r || r.empresaId !== empresaAtual.id || !Array.isArray(r.items)) return null;
+  const tipos = ['instalacao', 'manutencao', 'higienizacao'];
+  const sistemas = ['split', 'cassete', 'pisoteto', 'dutado', 'multi', 'vrf'];
+  const dificuldades = ['facil', 'medio', 'dificil'];
+  const evapTipos = ['hiwall', 'cassete', 'pisoteto', 'dutado'];
+  r.items = r.items.map(it => {
+    const base = novoItemAvulso();
+    if (!it || typeof it !== 'object') return base;
+    if (tipos.includes(it.tipo)) base.tipo = it.tipo;
+    if (sistemas.includes(it.sistema)) base.sistema = it.sistema;
+    if (typeof it.porte === 'string' && it.porte) base.porte = it.porte;
+    if (dificuldades.includes(it.dificuldade)) base.dificuldade = it.dificuldade;
+    base.metros = parseFloat(it.metros) || 0;
+    base.suporte = !!it.suporte;
+    base.eletrica220 = !!it.eletrica220;
+    base.condBtus = parseFloat(it.condBtus) || 0;
+    base.pecasDesc = typeof it.pecasDesc === 'string' ? it.pecasDesc.slice(0, 200) : '';
+    base.pecas = parseFloat(it.pecas) || 0;
+    base.extraDesc = typeof it.extraDesc === 'string' ? it.extraDesc.slice(0, 200) : '';
+    base.extraValor = parseFloat(it.extraValor) || 0;
+    base.evaps = (Array.isArray(it.evaps) ? it.evaps : []).map(ev => ({
+      id: avNextId++,
+      tipo: ev && evapTipos.includes(ev.tipo) ? ev.tipo : 'hiwall',
+      btus: parseFloat(ev && ev.btus) || 0,
+      metros: parseFloat(ev && ev.metros) || 0
+    }));
+    return base;
+  });
+  r.clienteId = typeof r.clienteId === 'string' ? r.clienteId : '';
+  r.clienteNome = typeof r.clienteNome === 'string' ? r.clienteNome.slice(0, 200) : '';
+  return r;
+}
 
 function money(v) { return v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }); }
 
@@ -4477,15 +4564,19 @@ function novoItemAvulso() {
 }
 
 function renderAvulso() {
+  avPrecosNaoSalvos = false;
   avEdicao = null;
   avEmitidoEm = null;
-  avItems = [novoItemAvulso()];
+  avClienteSelecionadoId = '';
+  const rascunho = (arguments[0] && arguments[0].semRascunho) ? null : avRascunhoLer();
+  avItems = rascunho ? rascunho.items : [novoItemAvulso()];
   const c = Object.assign({}, VALORES_PADRAO, empresaAtual.precos.config);
   const emp = empresaAtual.precos.dadosEmpresa;
 
   document.getElementById("conteudo").innerHTML = `
     <div id="avEditor">
       <div class="card hidden" id="avEdicaoBanner" style="border-left:4px solid var(--ambar, #f59e0b);"></div>
+      <div class="card hidden" id="avRascunhoBanner" style="border-left:4px solid var(--ambar, #f59e0b);"></div>
       <div class="card">
         <details>
           <summary>Configurações de preço (valores médios, ajuste aqui)</summary>
@@ -4512,7 +4603,8 @@ function renderAvulso() {
             <span>Materiais base — instalação (R$)</span><input type="number" id="materiaisInstalacao" value="${c.materiaisInstalacao}">
             <span>Insumos — manutenção/higienização (R$)</span><input type="number" id="materiaisManutencao" value="${c.materiaisManutencao}">
           </div>
-          <div class="note">Ajustes aqui são salvos automaticamente na sua conta.</div>
+          <div class="note" id="avPrecosStatus">Alterações nos preços só são gravadas ao tocar em "Salvar preços".</div>
+          <button class="btn" id="avSalvarPrecosBtn" type="button">Salvar preços</button>
           <div class="voltar-link" id="restaurarPadraoBtn" style="margin-top:8px;">Restaurar valores padrão de fábrica</div>
         </details>
       </div>
@@ -4582,6 +4674,35 @@ function renderAvulso() {
   `;
 
   ligarEventosAvulso();
+  if (rascunho) {
+    avClienteSelecionadoId = rascunho.clienteId;
+    document.getElementById('avClienteNome').value = rascunho.clienteNome;
+    if (rascunho.validadeDias) document.getElementById('avValidadeDias').value = rascunho.validadeDias;
+    if (rascunho.desconto) {
+      document.getElementById('avDescontoTipo').value = rascunho.desconto.tipo === 'fixo' ? 'fixo' : 'percentual';
+      document.getElementById('avDescontoValor').value = rascunho.desconto.valor || 0;
+    }
+    const quando = rascunho.salvoEm && !isNaN(new Date(rascunho.salvoEm))
+      ? ' salvo neste aparelho em ' + new Date(rascunho.salvoEm).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+      : ' salvo neste aparelho';
+    const banner = document.getElementById('avRascunhoBanner');
+    banner.innerHTML = '<b>Rascunho restaurado</b>' + (rascunho.clienteNome ? ' · ' + esc(rascunho.clienteNome) : '') +
+      '<div class="note" style="margin-top:6px;">Você tinha um orçamento não salvo' + quando + '. Continue de onde parou ou descarte pra começar do zero.</div>' +
+      '<div class="voltar-link" id="avDescartarRascunhoBtn" style="margin-top:8px;">Descartar rascunho</div>';
+    banner.classList.remove('hidden');
+    document.getElementById('avDescartarRascunhoBtn').addEventListener('click', async () => {
+      if (!(await confirmarAcao('Descartar o rascunho e começar um orçamento do zero?', { titulo: 'Descartar rascunho', textoConfirmar: 'Descartar' }))) return;
+      avRascunhoLimpar();
+      avClienteSelecionadoId = '';
+      avItems = [novoItemAvulso()];
+      document.getElementById('avClienteNome').value = '';
+      document.getElementById('avClienteSelect').value = '';
+      document.getElementById('avValidadeDias').value = 7;
+      document.getElementById('avDescontoTipo').value = 'percentual';
+      document.getElementById('avDescontoValor').value = 0;
+      avRenderItems();
+    });
+  }
   avRenderItems();
 }
 
@@ -4801,6 +4922,7 @@ function avCalcular() {
     descontoBox.innerHTML = `<div class="label" style="margin-top:10px;">Valor à vista (com desconto)</div><div class="value" style="font-size:26px;">${money(desconto.totalComDesconto)}</div><div style="font-size:12px;color:#dbeafe;">Desconto de ${money(desconto.valor)} (${desconto.percentual}%)</div>`;
     descontoBox.classList.remove('hidden');
   } else { descontoBox.innerHTML = ''; descontoBox.classList.add('hidden'); }
+  avRascunhoAgendar();
 }
 
 function avItemDescricaoCliente(it) {
@@ -5043,7 +5165,7 @@ async function orcEditar(orcamentoId, clienteId) {
   const dados = orc.dados || {};
   ativarTab('avulso');
   document.getElementById('conteudo').dataset.abaAtual = 'avulso';
-  renderAvulso(); // reinicia a calculadora (e zera avEdicao)
+  renderAvulso({ semRascunho: true }); // reinicia a calculadora (e zera avEdicao); edição não usa o rascunho do orçamento novo
 
   avItems = (dados.items || []).map(it => Object.assign(novoItemAvulso(), it, { id: avNextId++ }));
   avItems.forEach(it => { it.evaps = (it.evaps || []).map(ev => Object.assign({}, ev, { id: avNextId++ })); });
@@ -5127,26 +5249,34 @@ async function avSalvarOrcamento() {
   }).select().single();
   if (error) { msg.className = 'msg erro'; msg.textContent = 'Erro ao salvar orçamento.'; return; }
   avOrcamentoSalvoId = data.id;
+  avRascunhoLimpar();
   msg.className = 'msg ok';
   msg.textContent = 'Orçamento salvo no histórico do cliente!';
   avancarTour('orcamento');
   document.getElementById('avAgendarBox').classList.remove('hidden');
 }
 
-function avSalvarConfigDebounced() {
-  clearTimeout(avSalvarTimeout);
-  avSalvarTimeout = setTimeout(avSalvarConfig, 800);
+function avMarcarPrecosNaoSalvos() {
+  avPrecosNaoSalvos = true;
+  const status = document.getElementById('avPrecosStatus');
+  if (status) status.textContent = 'Alterações não salvas — toque em "Salvar preços" para gravar.';
 }
 
+// Só grava quando o usuário toca em "Salvar preços" (nada é salvo ao digitar).
 async function avSalvarConfig() {
   const c = avCfg()._raw;
   const dadosEmpresa = empresaAtual.precos.dadosEmpresa || {};
-  if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Ajuste de novo com conexão.', 'erro'); return; }
+  if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Toque em "Salvar preços" de novo com conexão.', 'erro'); return; }
   const precosAnteriores = empresaAtual.precos;
-  const novosPrecos = { config: c, dadosEmpresa };
+  // Preserva as outras chaves de precos (ex.: pmoc do contrato), como já faz o ctSalvarConfig.
+  const novosPrecos = Object.assign({}, empresaAtual.precos, { config: c, dadosEmpresa });
   const { error } = await supabaseClient.from('empresas').update({ precos: novosPrecos }).eq('id', empresaAtual.id);
   if (error) { mostrarToast('Erro ao salvar os valores. Tente novamente.', 'erro'); empresaAtual.precos = precosAnteriores; return; }
   empresaAtual.precos = novosPrecos;
+  avPrecosNaoSalvos = false;
+  const status = document.getElementById('avPrecosStatus');
+  if (status) status.textContent = 'Preços salvos.';
+  mostrarToast('Preços salvos.', 'ok');
 }
 
 function ligarEventosAvulso() {
@@ -5208,12 +5338,17 @@ function ligarEventosAvulso() {
     }
   });
 
-  document.querySelectorAll('#avEditor .price-grid input').forEach(el => {
-    el.addEventListener('input', () => { avCalcular(); avSalvarConfigDebounced(); });
+  // Só os campos da tabela de preços marcam alteração pendente (o desconto à vista, que
+  // também fica num .price-grid, não é configuração de preço e não deve gravar nada).
+  Object.keys(VALORES_PADRAO).forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', () => { avCalcular(); avMarcarPrecosNaoSalvos(); });
   });
+  document.getElementById('avSalvarPrecosBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, avSalvarConfig));
   document.getElementById('restaurarPadraoBtn').addEventListener('click', () => {
     Object.keys(VALORES_PADRAO).forEach(id => { document.getElementById(id).value = VALORES_PADRAO[id]; });
-    avCalcular(); avSalvarConfig();
+    avCalcular(); avMarcarPrecosNaoSalvos();
+    mostrarToast('Valores padrão preenchidos — toque em "Salvar preços" para gravar.', 'ok');
   });
 
   document.getElementById('avDescontoTipo').addEventListener('input', avCalcular);
@@ -5238,6 +5373,11 @@ function ligarEventosAvulso() {
       salvarBtn.textContent = 'Salvar alterações do orçamento';
       voltarClienteBtn.classList.remove('hidden');
     } else {
+      if (avClienteSelecionadoId && avClientesCache.some(c => c.id === avClienteSelecionadoId)) {
+        select.value = avClienteSelecionadoId;
+      } else if (avClienteSelecionadoId) {
+        avClienteSelecionadoId = ''; // cliente do rascunho não existe mais: mantém só o nome exibido
+      }
       salvarBtn.textContent = 'Salvar orçamento no histórico do cliente';
       voltarClienteBtn.classList.add('hidden');
     }
@@ -5247,8 +5387,10 @@ function ligarEventosAvulso() {
   });
   document.getElementById('avClienteSelect').addEventListener('change', (e) => {
     const c = avClientesCache.find(c => c.id === e.target.value);
+    if (!avEdicao) avClienteSelecionadoId = e.target.value || '';
     if (c) document.getElementById('avClienteNome').value = c.nome;
     avMontarProposta();
+    avRascunhoAgendar();
   });
   document.getElementById('avSalvarOrcamentoBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, avSalvarOrcamento));
   document.getElementById('avIrParaOSBtn').addEventListener('click', () => {
@@ -5260,8 +5402,8 @@ function ligarEventosAvulso() {
     document.getElementById('avClientView').classList.add('hidden');
     document.getElementById('avEditor').classList.remove('hidden');
   });
-  document.getElementById('avClienteNome').addEventListener('input', avMontarProposta);
-  document.getElementById('avValidadeDias').addEventListener('input', avMontarProposta);
+  document.getElementById('avClienteNome').addEventListener('input', () => { avMontarProposta(); avRascunhoAgendar(); });
+  document.getElementById('avValidadeDias').addEventListener('input', () => { avMontarProposta(); avRascunhoAgendar(); });
   document.getElementById('avNovaAbaBtn').addEventListener('click', () => {
     const d = avGerarDados();
     const html = avBuildStandaloneHTML(d);
@@ -5291,7 +5433,7 @@ let ctEquipamentos = [];
 let ctContadorId = 0;
 let ctClientesCache = [];
 let ctContratoSalvoId = null;
-let ctSalvarConfigTimeout = null;
+let ctPrecosNaoSalvos = false; // preços do contrato editados e ainda não gravados
 
 function ctNovoEquip(dados) {
   ctContadorId++;
@@ -5357,6 +5499,7 @@ function ctVisitasPorAno() {
 }
 
 function renderContrato() {
+  ctPrecosNaoSalvos = false;
   ctEquipamentos = [ctNovoEquip()];
   const conf = Object.assign({}, CT_VALORES_PADRAO, (empresaAtual.precos.pmoc || {}));
 
@@ -5407,7 +5550,7 @@ function renderContrato() {
       <div class="card">
         <details>
           <summary>Ajustar tabela de preços (valores médios editáveis)</summary>
-          <div class="note">Preço base = por visita, por equipamento. Ajuste aqui e o cálculo já atualiza.</div>
+          <div class="note">Preço base = por visita, por equipamento. Ajuste aqui e o cálculo já atualiza, mas os preços só são gravados ao tocar em "Salvar preços".</div>
           <div class="price-grid">
             <span>Base Split (R$)</span><input type="number" id="pBaseSplit" value="${conf.pBaseSplit}">
             <span>Base Cassete (R$)</span><input type="number" id="pBaseCassete" value="${conf.pBaseCassete}">
@@ -5422,6 +5565,8 @@ function renderContrato() {
             <span>R$ por km (ida e volta)</span><input type="number" step="0.5" id="pKm" value="${conf.pKm}">
             <span>Taxa fixa/visita (R$)</span><input type="number" id="pTaxaVisita" value="${conf.pTaxaVisita}">
           </div>
+          <div class="note" id="ctPrecosStatus">Nenhuma alteração pendente.</div>
+          <button class="btn" id="ctSalvarPrecosBtn" type="button">Salvar preços</button>
         </details>
       </div>
 
@@ -5561,18 +5706,34 @@ function ctCalcular() {
   else { badge.className = 'status-tag status-concluido'; badge.textContent = '< 5 TR — PMOC simplificado (sem RT/ART)'; }
 }
 
-function ctSalvarConfigDebounced() {
-  clearTimeout(ctSalvarConfigTimeout);
-  ctSalvarConfigTimeout = setTimeout(async () => {
-    const c = ctCfg();
-    if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Ajuste de novo com conexão.', 'erro'); return; }
-    const precosAnteriores = empresaAtual.precos;
-    const novosPrecos = Object.assign({}, empresaAtual.precos, { pmoc: c });
-    const { error } = await supabaseClient.from('empresas').update({ precos: novosPrecos }).eq('id', empresaAtual.id);
-    if (error) { mostrarToast('Erro ao salvar os valores. Tente novamente.', 'erro'); empresaAtual.precos = precosAnteriores; return; }
-    empresaAtual.precos = novosPrecos;
-  }, 800);
+function ctMarcarPrecosNaoSalvos() {
+  ctPrecosNaoSalvos = true;
+  const status = document.getElementById('ctPrecosStatus');
+  if (status) status.textContent = 'Alterações não salvas — toque em "Salvar preços" para gravar.';
 }
+
+// Só grava quando o usuário toca em "Salvar preços" (nada é salvo ao digitar).
+async function ctSalvarConfig() {
+  const c = ctCfg();
+  if (!navigator.onLine) { mostrarToast('Sem internet — os valores não foram salvos. Toque em "Salvar preços" de novo com conexão.', 'erro'); return; }
+  const precosAnteriores = empresaAtual.precos;
+  const novosPrecos = Object.assign({}, empresaAtual.precos, { pmoc: c });
+  const { error } = await supabaseClient.from('empresas').update({ precos: novosPrecos }).eq('id', empresaAtual.id);
+  if (error) { mostrarToast('Erro ao salvar os valores. Tente novamente.', 'erro'); empresaAtual.precos = precosAnteriores; return; }
+  empresaAtual.precos = novosPrecos;
+  ctPrecosNaoSalvos = false;
+  const status = document.getElementById('ctPrecosStatus');
+  if (status) status.textContent = 'Preços salvos.';
+  mostrarToast('Preços salvos.', 'ok');
+}
+
+// Avisa ao fechar/recarregar a página com preços editados e não salvos (só se o
+// editor correspondente ainda estiver na tela).
+window.addEventListener('beforeunload', (e) => {
+  const pendente = (avPrecosNaoSalvos && document.getElementById('avPrecosStatus')) ||
+    (ctPrecosNaoSalvos && document.getElementById('ctPrecosStatus'));
+  if (pendente) { e.preventDefault(); e.returnValue = ''; }
+});
 
 function ligarEventosContrato() {
   document.getElementById('ctAddEquipBtn').addEventListener('click', () => { ctEquipamentos.push(ctNovoEquip()); ctRenderEquip(); });
@@ -5644,9 +5805,12 @@ function ligarEventosContrato() {
     ctCalcular();
   });
   document.getElementById('ctFreqCustom').addEventListener('input', ctCalcular);
-  document.querySelectorAll('#ctEditor .price-grid input').forEach(el => {
-    if (el.id) el.addEventListener('input', () => { ctCalcular(); ctSalvarConfigDebounced(); });
+  // Só os campos da tabela de preços marcam alteração pendente.
+  Object.keys(CT_VALORES_PADRAO).forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', () => { ctCalcular(); ctMarcarPrecosNaoSalvos(); });
   });
+  document.getElementById('ctSalvarPrecosBtn').addEventListener('click', (e) => comCarregamento(e.currentTarget, ctSalvarConfig));
 
   document.getElementById('ctClienteSelect').addEventListener('change', (e) => {
     const c = ctClientesCache.find(c => c.id === e.target.value);
