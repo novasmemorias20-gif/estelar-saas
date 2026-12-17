@@ -1265,7 +1265,7 @@ async function salvarDadosEmpresa() {
 
 // Aparece no rodapé da aba Ajustes — ajuda a confirmar se um aparelho já pegou a última
 // atualização. Suba isso junto com o CACHE_NOME lá no sw.js sempre que publicar uma mudança.
-const VERSAO_APP = '2026.12.17.2';
+const VERSAO_APP = '2026.12.17.5';
 window.__versaoApp = VERSAO_APP;
 
 const FINANCEIRO_OCULTO_KEY = 'estelar_financeiro_oculto';
@@ -4473,7 +4473,7 @@ let avEdicao = null; // { id, clienteId, nome, osId, pago } quando estamos edita
 function money(v) { return v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }); }
 
 function novoItemAvulso() {
-  return { id: avNextId++, tipo: 'instalacao', sistema: 'split', porte: '12000', dificuldade: 'medio', metros: 3, suporte: false, eletrica220: false, condBtus: 18000, evaps: [], pecasDesc: '', pecas: 0, extraDesc: '', extraValor: 0 };
+  return { id: avNextId++, qtd: 1, tipo: 'instalacao', sistema: 'split', porte: '12000', dificuldade: 'medio', metros: 3, suporte: false, eletrica220: false, condBtus: 18000, evaps: [], pecasDesc: '', pecas: 0, extraDesc: '', extraValor: 0 };
 }
 
 function renderAvulso() {
@@ -4628,6 +4628,9 @@ function avAdicionalTipo(chave, c) {
   return chave === 'cassete' ? (c.addCassete || 0) : chave === 'pisoteto' ? (c.addPisoTeto || 0) : chave === 'dutado' ? (c.addDutado || 0) : 0;
 }
 
+// Quantidade de máquinas iguais agrupadas neste item (orçamentos antigos não têm o campo = 1).
+function avQtd(it) { return Math.min(999, Math.max(1, parseInt(it && it.qtd) || 1)); }
+
 function avCalcItem(it, c) {
   const sistema = it.sistema || 'split';
   const baseServico = it.tipo === 'instalacao' ? c.baseInstalacao : (it.tipo === 'manutencao' ? c.baseManutencao : c.baseHigienizacao);
@@ -4653,7 +4656,9 @@ function avCalcItem(it, c) {
   }
   const pecasValor = it.tipo === 'manutencao' ? (parseFloat(it.pecas) || 0) : 0;
   const extraValor = parseFloat(it.extraValor) || 0;
-  return { maoDeObra, materiais, pecas: pecasValor, extra: extraValor, total: maoDeObra + materiais + pecasValor + extraValor };
+  const qtd = avQtd(it);
+  const unitario = maoDeObra + materiais + pecasValor + extraValor;
+  return { maoDeObra: maoDeObra * qtd, materiais: materiais * qtd, pecas: pecasValor * qtd, extra: extraValor * qtd, qtd, unitario, total: unitario * qtd };
 }
 
 // Simultaneidade = soma das evaporadoras ÷ capacidade da condensadora
@@ -4737,13 +4742,21 @@ function avRenderItems() {
         <div class="checkbox-row"><input type="checkbox" data-field="eletrica220" data-id="${it.id}" ${it.eletrica220 ? 'checked' : ''}><label>Instalação elétrica 220V</label></div>` : '') +
       (it.tipo === 'manutencao' ?
         `<label>Peça(s) a substituir — descrição (opcional)</label>
-        <input type="text" placeholder="ex: capacitor, placa" data-field="pecasDesc" data-id="${it.id}" value="${it.pecasDesc || ''}">
+        <input type="text" placeholder="ex: capacitor, placa" data-field="pecasDesc" data-id="${it.id}" value="${esc(it.pecasDesc || '')}">
         <label>Valor da(s) peça(s) (R$)</label>
         <input type="number" min="0" step="1" data-field="pecas" data-id="${it.id}" value="${it.pecas || 0}">` : '') +
       `<label>Custo extra personalizado (opcional)</label>
-      <input type="text" placeholder="ex: suporte sob medida" data-field="extraDesc" data-id="${it.id}" value="${it.extraDesc || ''}">
+      <input type="text" placeholder="ex: suporte sob medida" data-field="extraDesc" data-id="${it.id}" value="${esc(it.extraDesc || '')}">
       <input type="number" min="0" step="1" placeholder="Valor do custo extra (R$)" data-field="extraValor" data-id="${it.id}" value="${it.extraValor || 0}" style="margin-top:6px;">
-      <div class="item-subtotal"><span>Subtotal do item</span><b class="subtotal-value"></b></div>`;
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;">
+        <label style="margin:0;">Máquinas iguais</label>
+        <button class="remove-btn" type="button" data-qtd-menos="${it.id}" title="Tirar uma máquina deste grupo" style="width:34px;height:34px;font-size:16px;">−</button>
+        <input type="number" min="1" max="999" step="1" inputmode="numeric" data-field="qtd" data-id="${it.id}" value="${avQtd(it)}" style="width:64px;text-align:center;">
+        <button class="remove-btn" type="button" data-qtd-mais="${it.id}" title="Adicionar mais uma máquina igual" style="width:34px;height:34px;font-size:16px;">+</button>
+        <button class="add-btn" type="button" data-qtd-mais="${it.id}" style="width:auto;flex:1;min-width:170px;margin:0;padding:9px;">+ Adicionar mais uma igual</button>
+        <button class="add-btn" type="button" data-duplicar-item="${it.id}" title="Copia este grupo como item separado, pra alterar só a cópia" style="width:auto;margin:0;padding:9px;">Duplicar como item separado</button>
+      </div>
+      <div class="item-subtotal"><span class="subtotal-label">Subtotal do item</span><b class="subtotal-value"></b></div>`;
     container.appendChild(div);
   });
   container.insertAdjacentHTML('beforeend', '<datalist id="avBtusList">' + [7000, 9000, 12000, 18000, 24000, 30000, 36000, 48000, 60000, 76000, 96000].map(v => `<option value="${v}">`).join('') + '</datalist>');
@@ -4770,6 +4783,8 @@ function avCalcular() {
     const card = cards[idx];
     if (card) {
       card.querySelector('.subtotal-value').textContent = money(r.total);
+      const rotulo = card.querySelector('.subtotal-label');
+      if (rotulo) rotulo.textContent = r.qtd > 1 ? `Subtotal (${r.qtd} × ${money(r.unitario)})` : 'Subtotal do item';
       const sb = card.querySelector('.sim-box');
       if (sb) sb.innerHTML = avSimHtml(it);
     }
@@ -4779,7 +4794,7 @@ function avCalcular() {
   let bd = `<div><span>Mão de obra</span><span>${money(maoDeObraTotal)}</span></div><div><span>Materiais</span><span>${money(materiaisTotal)}</span></div>`;
   if (pecasTotal > 0) bd += `<div><span>Peças</span><span>${money(pecasTotal)}</span></div>`;
   if (extraTotal > 0) bd += `<div><span>Extras</span><span>${money(extraTotal)}</span></div>`;
-  bd += `<div><span>Itens</span><span>${avItems.length}</span></div>`;
+  bd += `<div><span>Itens</span><span>${avItems.reduce((t, it) => t + avQtd(it), 0)}</span></div>`;
   document.getElementById('avBreakdown').innerHTML = bd;
   const descontoBox = document.getElementById('avDescontoResumo');
   if (desconto.valor > 0) {
@@ -4814,7 +4829,8 @@ function avItemDescricaoCliente(it) {
       if (it.eletrica220) detalhe += ' + instalação elétrica 220V';
     } else if (it.tipo === 'manutencao' && it.pecasDesc) detalhe += ' — peça: ' + it.pecasDesc;
   }
-  return { titulo, detalhe: detalhe + extraSufixo };
+  const qtd = avQtd(it);
+  return { titulo, detalhe: (qtd > 1 ? qtd + '× ' : '') + detalhe + extraSufixo };
 }
 
 let avOrcamentoNumero = null;
@@ -5151,6 +5167,7 @@ function ligarEventosAvulso() {
       return;
     }
     if (field === 'suporte' || field === 'eletrica220') it[field] = e.target.checked;
+    else if (field === 'qtd') it.qtd = Math.min(999, Math.max(1, parseInt(e.target.value) || 1));
     else if (field === 'metros' || field === 'pecas' || field === 'extraValor' || field === 'condBtus') it[field] = parseFloat(e.target.value) || 0;
     else it[field] = e.target.value;
     if (field === 'sistema') { avAplicarSistema(it); avRenderItems(); }
@@ -5161,6 +5178,23 @@ function ligarEventosAvulso() {
   document.getElementById('avItemsContainer').addEventListener('click', (e) => {
     const id = e.target.getAttribute('data-remove');
     if (id) { avItems = avItems.filter(i => i.id !== parseInt(id)); avRenderItems(); return; }
+    const qtdMais = e.target.getAttribute('data-qtd-mais');
+    if (qtdMais) { const it = avItems.find(i => i.id === parseInt(qtdMais)); if (it) { it.qtd = avQtd(it) + 1; avRenderItems(); } return; }
+    const qtdMenos = e.target.getAttribute('data-qtd-menos');
+    if (qtdMenos) { const it = avItems.find(i => i.id === parseInt(qtdMenos)); if (it) { it.qtd = Math.max(1, avQtd(it) - 1); avRenderItems(); } return; }
+    const duplicar = e.target.getAttribute('data-duplicar-item');
+    if (duplicar) {
+      const idx = avItems.findIndex(i => i.id === parseInt(duplicar));
+      if (idx >= 0) {
+        // Cópia profunda com ids novos: editar a cópia não altera o item original.
+        const copia = JSON.parse(JSON.stringify(avItems[idx]));
+        copia.id = avNextId++;
+        copia.evaps = (copia.evaps || []).map(ev => Object.assign({}, ev, { id: avNextId++ }));
+        avItems.splice(idx + 1, 0, copia);
+        avRenderItems();
+      }
+      return;
+    }
     const addEv = e.target.getAttribute('data-add-evap');
     if (addEv) {
       const it = avItems.find(i => i.id === parseInt(addEv));
@@ -5463,9 +5497,10 @@ function ctRenderEquip() {
 
     if (ehMultiplo) {
       const evapsHtml = (e.evaps || []).map((ev, idx) => `
-        <div class="price-grid" style="grid-template-columns: 1fr 70px 32px; margin-top:6px;">
+        <div class="price-grid" style="grid-template-columns: 1fr 64px 32px 32px; margin-top:6px;">
           <select data-eq="${e.id}" data-evap="${idx}" data-campo="porte">${CT_PORTES.map(p => `<option ${ev.porte === p ? 'selected' : ''}>${p}</option>`).join('')}</select>
           <input type="number" min="1" value="${ev.qtd}" data-eq="${e.id}" data-evap="${idx}" data-campo="qtd">
+          <button class="remove-btn" type="button" data-evap-mais="${e.id}:${idx}" title="Adicionar mais uma evaporadora igual">+</button>
           <button class="remove-btn" data-remove-evap="${e.id}:${idx}">✕</button>
         </div>`).join('');
       return `
@@ -5478,7 +5513,10 @@ function ctRenderEquip() {
           </div>
           <label style="margin-top:10px;">Evaporadoras nesta condensadora</label>
           ${evapsHtml}
-          <button class="add-btn" style="margin-top:10px; padding:9px;" data-add-evap="${e.id}">+ Evaporadora</button>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+            <button class="add-btn" style="flex:1;min-width:150px;margin:0;padding:9px;" data-add-evap="${e.id}">+ Evaporadora</button>
+            <button class="add-btn" style="flex:1;min-width:190px;margin:0;padding:9px;" data-duplicar-equip="${e.id}" title="Copia esta condensadora como item separado, pra alterar só a cópia">Duplicar como item separado</button>
+          </div>
         </div>`;
     }
     return `
@@ -5487,9 +5525,17 @@ function ctRenderEquip() {
         <div class="grid3">
           <div class="field"><label>Tipo</label>${seletorTipo}</div>
           <div class="field"><label>Porte</label><select data-eq="${e.id}" data-campo="porte">${CT_PORTES.map(p => `<option ${e.porte === p ? 'selected' : ''}>${p}</option>`).join('')}</select></div>
-          <div class="field"><label>Quantidade</label><input type="number" min="1" value="${e.qtd}" data-eq="${e.id}" data-campo="qtd"></div>
+          <div class="field"><label>Quantidade</label><div style="display:flex;gap:6px;align-items:center;">
+            <button class="remove-btn" type="button" data-qtd-menos="${e.id}" title="Tirar uma máquina deste grupo" style="width:34px;height:34px;font-size:16px;flex-shrink:0;">−</button>
+            <input type="number" min="1" value="${e.qtd}" data-eq="${e.id}" data-campo="qtd" style="min-width:0;text-align:center;">
+            <button class="remove-btn" type="button" data-qtd-mais="${e.id}" title="Adicionar mais uma máquina igual" style="width:34px;height:34px;font-size:16px;flex-shrink:0;">+</button>
+          </div></div>
           <div class="field"><label>Acesso</label>${seletorAcesso}</div>
           <div class="field"><label>Condição</label>${seletorCondicao}</div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
+          <button class="add-btn" type="button" data-qtd-mais="${e.id}" style="flex:1;min-width:170px;margin:0;padding:9px;">+ Adicionar mais uma igual</button>
+          <button class="add-btn" type="button" data-duplicar-equip="${e.id}" title="Copia este grupo como item separado, pra alterar só a cópia" style="flex:1;min-width:190px;margin:0;padding:9px;">Duplicar como item separado</button>
         </div>
       </div>`;
   }).join('');
@@ -5557,6 +5603,29 @@ function ligarEventosContrato() {
   document.getElementById('ctListaEquip').addEventListener('click', (e) => {
     const remEquip = e.target.getAttribute('data-remove-equip');
     if (remEquip) { ctEquipamentos = ctEquipamentos.filter(x => x.id !== parseInt(remEquip)); ctRenderEquip(); return; }
+    const qtdMais = e.target.getAttribute('data-qtd-mais');
+    if (qtdMais) { const eq = ctEquipamentos.find(x => x.id === parseInt(qtdMais)); if (eq) { eq.qtd = Math.max(1, parseInt(eq.qtd) || 1) + 1; ctRenderEquip(); } return; }
+    const qtdMenos = e.target.getAttribute('data-qtd-menos');
+    if (qtdMenos) { const eq = ctEquipamentos.find(x => x.id === parseInt(qtdMenos)); if (eq) { eq.qtd = Math.max(1, (parseInt(eq.qtd) || 1) - 1); ctRenderEquip(); } return; }
+    const evapMais = e.target.getAttribute('data-evap-mais');
+    if (evapMais) {
+      const [eqId, idx] = evapMais.split(':').map(Number);
+      const eq = ctEquipamentos.find(x => x.id === eqId);
+      if (eq && eq.evaps && eq.evaps[idx]) { eq.evaps[idx].qtd = Math.max(1, parseInt(eq.evaps[idx].qtd) || 1) + 1; ctRenderEquip(); }
+      return;
+    }
+    const duplicar = e.target.getAttribute('data-duplicar-equip');
+    if (duplicar) {
+      const idx = ctEquipamentos.findIndex(x => x.id === parseInt(duplicar));
+      if (idx >= 0) {
+        // Cópia profunda com id novo: editar a cópia não altera o item original.
+        const copia = JSON.parse(JSON.stringify(ctEquipamentos[idx]));
+        copia.id = ++ctContadorId;
+        ctEquipamentos.splice(idx + 1, 0, copia);
+        ctRenderEquip();
+      }
+      return;
+    }
     const addEvap = e.target.getAttribute('data-add-evap');
     if (addEvap) { const eq = ctEquipamentos.find(x => x.id === parseInt(addEvap)); eq.evaps.push({ porte: '9k', qtd: 1 }); ctRenderEquip(); return; }
     const remEvap = e.target.getAttribute('data-remove-evap');
